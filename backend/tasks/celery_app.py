@@ -28,6 +28,9 @@ app.conf.update(
         "tasks.aldi_tasks.analyse_aldi_upload": {"queue": "reports"},
         "tasks.aldi_recommend_tasks.recommend_aldi_products": {"queue": "reports"},
         "tasks.aldi_recommend_tasks.backfill_aldi_thumbnails": {"queue": "reports"},
+        # In-store White Space (2026-11-29): range extraction and coverage
+        # checks are interactive, so they skip the catalogue backlog too.
+        "tasks.ws_tasks.*": {"queue": "reports"},
         "tasks.scrape_tasks.*": {"queue": "scrape"},
         "tasks.analysis_tasks.*": {"queue": "analysis"},
         "tasks.aldi_tasks.*": {"queue": "aldi"},
@@ -81,4 +84,4 @@ app.conf.update(
 )
 
 # Explicitly include task modules so Celery registers them on startup
-app.conf.update(include=["tasks.scrape_tasks", "tasks.analysis_tasks", "tasks.aldi_tasks", "tasks.aldi_recommend_tasks", "tasks.instore_tasks", "tasks.catalogue_tasks"])
+app.conf.update(include=["tasks.scrape_tasks", "tasks.analysis_tasks", "tasks.aldi_tasks", "tasks.aldi_recommend_tasks", "tasks.instore_tasks", "tasks.catalogue_tasks", "tasks.ws_tasks"])

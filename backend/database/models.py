@@ -1005,3 +1005,75 @@ class RanksharpProductSale(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     product: Mapped["RanksharpProduct"] = relationship(back_populates="sales")
+
+
+# ── In-store White Space (2026-11-29) ────────────────────────────────────────
+# Month → three category reports (Home Storage, Tabletop & Candle, Food
+# Storage). Each report holds its ALDI range (uploads + an editable product
+# table) and the coverage check of the month's in-store themes against it.
+# Spec: "White Space Discovery – Build Spec for In-store Trends".
+
+class WsMonth(Base):
+    """Shared inputs for one range month. The in-store analysis used is a Set
+    (trend report + generation); NULL = the default (US, all retailers,
+    that month, latest Set)."""
+    __tablename__ = "ws_months"
+
+    month: Mapped[str] = mapped_column(String(7), primary_key=True)          # "2026-09"
+    analysis_report_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    analysis_generation: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class WsReport(Base):
+    """One category report for one month."""
+    __tablename__ = "ws_reports"
+    __table_args__ = (UniqueConstraint("month", "category", name="uq_ws_report_month_category"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    month: Mapped[str] = mapped_column(String(7), nullable=False, index=True)
+    category: Mapped[str] = mapped_column(String(30), nullable=False)         # home_storage | tabletop_candle | food_storage
+    range_status: Mapped[str] = mapped_column(String(16), default="empty")    # empty | extracting | ready | failed
+    range_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    range_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    coverage_status: Mapped[str] = mapped_column(String(16), default="none")  # none | queued | running | ready | failed
+    coverage_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    coverage: Mapped[list] = mapped_column(JSON, default=list)                # one row per in-store theme
+    coverage_analysis: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)  # the Set it was checked against
+    gaps_approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class WsRangeUpload(Base):
+    """One page of an ALDI range upload, stored as a JPEG so it can be shown,
+    sent to the model and cropped per product. A PDF becomes one row per page."""
+    __tablename__ = "ws_range_uploads"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    report_id: Mapped[int] = mapped_column(ForeignKey("ws_reports.id", ondelete="CASCADE"), nullable=False, index=True)
+    filename: Mapped[str] = mapped_column(String(300), nullable=False)
+    display_name: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    page: Mapped[int] = mapped_column(Integer, default=1)
+    image: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="pending")        # pending | done | failed
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class WsRangeItem(Base):
+    """One ALDI product in a category's range, extracted then checked by the team."""
+    __tablename__ = "ws_range_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    report_id: Mapped[int] = mapped_column(ForeignKey("ws_reports.id", ondelete="CASCADE"), nullable=False, index=True)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    upload_id: Mapped[Optional[int]] = mapped_column(ForeignKey("ws_range_uploads.id", ondelete="SET NULL"), nullable=True)
+    bbox: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)         # [x, y, w, h], 0–1, on the upload image
+    name: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    type: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    material: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    colour: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    pattern: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    theme: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

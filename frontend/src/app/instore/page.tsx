@@ -5,6 +5,7 @@ import { useSearchParams, usePathname, useRouter } from "next/navigation";
 import clsx from "clsx";
 import InStoreRecommendationsModal from "@/components/InStoreRecommendationsModal";
 import InStoreTrendImageLightbox from "@/components/InStoreTrendImageLightbox";
+import WhiteSpace from "@/components/WhiteSpace";
 
 /** Small client button — opens the paginated recommendations modal. */
 function InStoreViewAllButton({ trend }: { trend: InStoreTrend }) {
@@ -1080,7 +1081,57 @@ function InStoreTrendsPageInner() {
 export default function InStoreTrendsPage() {
   return (
     <Suspense fallback={<div className="p-8 text-sm text-stone-400">Loading in-store trends…</div>}>
-      <InStoreTrendsPageInner />
+      <InStoreTabs />
     </Suspense>
+  );
+}
+
+// Two views (2026-11-29): the existing In-store trends page, unchanged, and
+// White Space (month → three category reports). The view lives in the URL
+// (?view=whitespace&month=YYYY-MM&ws=<report id>&step=N) so links and
+// refreshes keep the place.
+function InStoreTabs() {
+  const searchParams = useSearchParams();
+  const pathname = usePathname();
+  const router = useRouter();
+  const view = searchParams.get("view") === "whitespace" ? "whitespace" : "trends";
+  const setParams = (updates: Record<string, string | null>) => {
+    const p = new URLSearchParams(searchParams.toString());
+    for (const [k, v] of Object.entries(updates)) {
+      if (v === null || v === "") p.delete(k); else p.set(k, v);
+    }
+    const qs = p.toString();
+    router.push(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+  };
+  const tab = (key: "trends" | "whitespace", label: string) => (
+    <button type="button" role="tab" aria-selected={view === key}
+            onClick={() => setParams(key === "whitespace" ? { view: "whitespace" } : { view: null, month: null, ws: null, step: null })}
+            className={clsx("px-4 py-2 rounded-lg text-sm transition-colors",
+              view === key ? "bg-stone-900 text-white font-semibold" : "text-stone-600 font-medium hover:bg-stone-100")}>
+      {label}
+    </button>
+  );
+  const num = (k: string) => { const v = searchParams.get(k); return v && /^\d+$/.test(v) ? Number(v) : null; };
+  return (
+    <div className="space-y-5">
+      <div role="tablist" aria-label="In-store views" className="flex gap-1 bg-white border border-stone-200 rounded-xl p-1 w-fit">
+        {tab("trends", "In-store trends")}
+        {tab("whitespace", "White Space")}
+      </div>
+      {view === "whitespace" ? (
+        <WhiteSpace
+          month={searchParams.get("month")}
+          reportId={num("ws")}
+          step={num("step")}
+          onNavigate={({ month, report, step }) => setParams({
+            ...(month !== undefined ? { month } : {}),
+            ...(report !== undefined ? { ws: report === null ? null : String(report) } : {}),
+            ...(step !== undefined ? { step: step === null ? null : String(step) } : {}),
+          })}
+        />
+      ) : (
+        <InStoreTrendsPageInner />
+      )}
+    </div>
   );
 }
