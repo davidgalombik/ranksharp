@@ -103,6 +103,12 @@ class Settings(BaseSettings):
     # Again is not blocked. Runs normally finish in 1–3 minutes.
     aldi_run_queue_timeout_min: int = 10
     aldi_run_stuck_timeout_min: int = 30
+    # In-store White Space step 3 (2026-11-30): one search per approved theme
+    # per team, 5 products each. Smaller than an ALDI Trends run (16 / 15 x2)
+    # because a theme is narrower; each theme costs roughly $0.6-1.0.
+    ws_queries_per_theme: int = 10
+    ws_verify_per_theme: int = 10
+    ws_theme_concurrency: int = 3      # themes searched at the same time
     # Legacy catalogue clustering on ALDI sessions (the old "Recommendations"
     # cards: vector search over the catalogue + an Opus clustering call, and
     # its own Try Again). Off since 2026-11-04 — hidden on the page and not

@@ -24,7 +24,9 @@ interface ReportSummary {
   range_status: "empty" | "extracting" | "ready" | "failed"; range_error: string | null; item_count: number;
   range_checked_at: string | null; coverage_status: "none" | "queued" | "running" | "ready" | "failed";
   coverage_error: string | null; coverage_counts: Counts; gaps_approved_at: string | null;
+  ws_rounds: number; ws_picks: number; ws_running: boolean;
 }
+interface TrendBible { id: number; name: string; status: "pending" | "done" | "failed"; notes: string | null; error: string | null }
 interface Upload { id: number; filename: string; display_name: string; page: number; status: string; error: string | null; image_url: string }
 interface Item {
   id?: number; upload_id?: number | null; bbox?: number[] | null;
@@ -112,7 +114,7 @@ export default function WhiteSpace({ month, reportId, step, onNavigate }: {
 // ── Month overview ────────────────────────────────────────────────────────────
 
 function MonthView({ month, onNavigate }: { month: string; onNavigate: (p: { month?: string | null; report?: number | null; step?: number | null }) => void }) {
-  const [data, setData] = useState<{ analysis: Analysis | null; reports: ReportSummary[] } | null>(null);
+  const [data, setData] = useState<{ analysis: Analysis | null; trend_bible: TrendBible | null; reports: ReportSummary[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [changing, setChanging] = useState(false);
   const [analyses, setAnalyses] = useState<Analysis[] | null>(null);
@@ -122,7 +124,8 @@ function MonthView({ month, onNavigate }: { month: string; onNavigate: (p: { mon
     catch (e) { setError(e instanceof Error ? e.message : "Could not load"); }
   }, [month]);
   useEffect(() => { setData(null); load(); }, [load]);
-  const busy = !!data?.reports.some((r) => r.range_status === "extracting" || ["queued", "running"].includes(r.coverage_status));
+  const busy = !!data && (data.trend_bible?.status === "pending" ||
+    data.reports.some((r) => r.range_status === "extracting" || r.ws_running || ["queued", "running"].includes(r.coverage_status)));
   useEffect(() => {
     if (!busy) return;
     const t = setInterval(load, 4000);
@@ -156,7 +159,7 @@ function MonthView({ month, onNavigate }: { month: string; onNavigate: (p: { mon
           Range month
           <select value={month} onChange={(e) => onNavigate({ month: e.target.value, report: null, step: null })}
                   className="h-10 px-3 border border-stone-300 rounded-xl bg-white text-sm font-semibold text-stone-900 min-w-[18rem]">
-            {months.map((m) => <option key={m} value={m}>{monthLabel(m)} → white space for {monthLabel(shiftMonth(m, 11))}</option>)}
+            {months.map((m) => <option key={m} value={m}>{monthLabel(m)} range · planning {monthLabel(shiftMonth(m, 11))}</option>)}
           </select>
         </label>
       </div>
@@ -191,13 +194,10 @@ function MonthView({ month, onNavigate }: { month: string; onNavigate: (p: { mon
               <button type="button" onClick={openChange} className="text-xs font-semibold text-blue-700 hover:underline">Change analysis</button>
             )}
           </div>
-          <div className="border border-dashed border-stone-200 rounded-xl p-3.5 space-y-1 text-stone-500">
-            <div className="text-sm font-bold">Trend Bible</div>
-            <p className="text-xs">Upload arrives with step 3 (finding white-space products).</p>
-          </div>
-          <div className="border border-dashed border-stone-200 rounded-xl p-3.5 space-y-1 text-stone-500">
-            <div className="text-sm font-bold">Market &amp; season</div>
-            <p className="text-xs">US. Season settings arrive with step 3.</p>
+          <TrendBibleBox month={month} tb={data?.trend_bible ?? null} onChange={load} />
+          <div className="border border-stone-200 rounded-xl p-3.5 space-y-1">
+            <div className="text-sm font-bold">Market</div>
+            <p className="text-xs text-stone-700">US. Searches look at what sells now, steered by the Trend Bible when there is one, as inspiration for the range 11 months out.</p>
           </div>
         </div>
       </section>
@@ -226,11 +226,13 @@ function ReportCard({ r, onOpen }: { r: ReportSummary; onOpen: (step: number) =>
       detail: ["queued", "running"].includes(r.coverage_status) ? "Checking themes…"
         : r.coverage_status === "ready" ? `${c.gap} gaps, ${c.thin} thin${gapsDone ? "" : " · review them"}` : r.coverage_status === "failed" ? "Check failed: try again" : "",
       state: gapsDone ? "done" : rangeDone ? "now" : "todo" },
-    { label: "White space", detail: gapsDone ? "Coming next" : "Runs after gaps are approved", state: "todo" },
+    { label: "White space",
+      detail: r.ws_running ? "Searching…" : r.ws_rounds ? `${r.ws_rounds} round${r.ws_rounds === 1 ? "" : "s"} · ${r.ws_picks} products` : gapsDone ? "Ready to search" : "Runs after gaps are approved",
+      state: r.ws_rounds ? "done" : gapsDone ? "now" : "todo" },
   ];
-  const badge = gapsDone ? ["Gaps approved", "bg-emerald-100 text-emerald-900"]
+  const badge = r.ws_picks ? ["Results ready", "bg-emerald-100 text-emerald-900"] : gapsDone ? ["Gaps approved", "bg-emerald-100 text-emerald-900"]
     : rangeDone || r.item_count ? ["Needs you", "bg-amber-100 text-amber-900"] : ["Not started", "bg-stone-100 text-stone-700"];
-  const cta = gapsDone ? ["Open report", 2] : rangeDone ? ["Review gaps", 2] : r.item_count || r.range_status === "extracting" ? ["Check the range", 1] : ["Upload ALDI range", 1];
+  const cta = gapsDone ? [r.ws_rounds ? "Open white-space board" : "Find white-space products", 3] : rangeDone ? ["Review gaps", 2] : r.item_count || r.range_status === "extracting" ? ["Check the range", 1] : ["Upload ALDI range", 1];
   return (
     <div className="bg-white border border-stone-200 rounded-2xl p-5 flex flex-col gap-4">
       <div className="flex items-center justify-between gap-2">
@@ -294,14 +296,14 @@ function ReportView({ reportId, step, onNavigate }: {
           </button>
           <h2 className="text-xl font-bold text-stone-900 mt-1">{d.label} · {monthLabel(d.month)}</h2>
         </div>
-        <span className="text-sm text-stone-500">White space for {monthLabel(shiftMonth(d.month, 11))}</span>
+        <span className="text-sm text-stone-500">Planning the {monthLabel(shiftMonth(d.month, 11))} range</span>
       </div>
 
       <ol className="grid grid-cols-1 sm:grid-cols-3 gap-2" aria-label="Steps">
         {stepLabels.map((label, i) => {
           const n = i + 1;
           const s = stepState(n);
-          const disabled = n === 2 ? !rangeDone && d.coverage_status === "none" : n === 3;
+          const disabled = n === 2 ? !rangeDone && d.coverage_status === "none" : n === 3 ? !d.gaps_approved_at : false;
           return (
             <li key={label}>
               <button type="button" disabled={disabled} onClick={() => onNavigate({ report: d.id, step: n })}
@@ -312,7 +314,7 @@ function ReportView({ reportId, step, onNavigate }: {
                   n === current ? "bg-amber-300 text-stone-900" : s === "done" ? "bg-emerald-600 text-white" : "border border-stone-300")}>
                   {s === "done" && n !== current ? "✓" : n}
                 </span>
-                {label}{n === 1 && d.item_count ? ` · ${d.item_count} products` : ""}{n === 3 ? " (coming next)" : ""}
+                {label}{n === 1 && d.item_count ? ` · ${d.item_count} products` : ""}
               </button>
             </li>
           );
@@ -322,11 +324,9 @@ function ReportView({ reportId, step, onNavigate }: {
       {error && <div className="bg-rose-50 border border-rose-200 text-rose-800 text-sm rounded-xl px-4 py-3">{error}</div>}
       {current === 1 && <RangeStep d={d} setD={setD} reload={load} onNext={() => onNavigate({ report: d.id, step: 2 })} />}
       {current === 2 && <GapsStep d={d} setD={setD} onBackToRange={() => onNavigate({ report: d.id, step: 1 })} />}
-      {current === 3 && (
-        <div className="bg-white border border-stone-200 rounded-2xl p-6 text-sm text-stone-600">
-          Step 3, finding white-space products for the approved themes, is being built next.
-        </div>
-      )}
+      {current === 3 && (d.gaps_approved_at
+        ? <BoardStep reportId={d.id} />
+        : <div className="bg-white border border-stone-200 rounded-2xl p-6 text-sm text-stone-600">Approve the gaps in step 2 first.</div>)}
     </div>
   );
 }
@@ -617,7 +617,7 @@ function GapsStep({ d, setD, onBackToRange }: { d: ReportDetail; setD: (d: Repor
       )}
       {d.gaps_approved_at && (
         <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 text-sm text-emerald-900">
-          Approved {new Date(d.gaps_approved_at + "Z").toLocaleString()}. Step 3, finding white-space products for these themes, is being built next. Editing the list clears the approval.
+          Approved {new Date(d.gaps_approved_at + "Z").toLocaleString()}. Step 3 searches these themes. Editing the list clears the approval.
         </div>
       )}
 
@@ -695,7 +695,7 @@ function GapsStep({ d, setD, onBackToRange }: { d: ReportDetail; setD: (d: Repor
 
       {err && <div className="bg-rose-50 border border-rose-200 text-rose-800 text-sm rounded-xl px-4 py-3">{err}</div>}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <span className="text-sm text-stone-600">Approving marks <strong className="text-stone-900">{on.length} theme{on.length === 1 ? "" : "s"}</strong> for the white-space search (step 3, coming next).</span>
+        <span className="text-sm text-stone-600">Approving marks <strong className="text-stone-900">{on.length} theme{on.length === 1 ? "" : "s"}</strong> for the white-space search in step 3.</span>
         <span className="flex gap-2">
           <button type="button" onClick={rerun} disabled={busy} className="h-12 px-4 rounded-xl border border-stone-300 bg-white text-sm font-semibold hover:bg-stone-50 disabled:opacity-50">Re-check gaps</button>
           <button type="button" onClick={approve} disabled={busy || on.length === 0 || !!d.gaps_approved_at}
@@ -705,5 +705,338 @@ function GapsStep({ d, setD, onBackToRange }: { d: ReportDetail; setD: (d: Repor
         </span>
       </div>
     </div>
+  );
+}
+
+// ── Trend Bible (optional) ───────────────────────────────────────────────────
+
+function TrendBibleBox({ month, tb, onChange }: { month: string; tb: TrendBible | null; onChange: () => void }) {
+  const ref = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [open, setOpen] = useState(false);
+  async function upload(files: FileList | null) {
+    if (!files?.[0]) return;
+    setBusy(true); setErr(null);
+    const fd = new FormData();
+    fd.append("file", files[0]);
+    try { await api(`${WS}/months/${month}/trend-bible`, { method: "POST", body: fd }); onChange(); }
+    catch (e) { setErr(e instanceof Error ? e.message : "Upload failed"); }
+    finally { setBusy(false); if (ref.current) ref.current.value = ""; }
+  }
+  async function remove() {
+    if (!tb || !confirm(`Remove ${tb.name}? Searches will run without it.`)) return;
+    await api(`${WS}/trend-bibles/${tb.id}`, { method: "DELETE" }).catch(() => null);
+    onChange();
+  }
+  return (
+    <div className="border border-stone-200 rounded-xl p-3.5 space-y-1">
+      <input ref={ref} type="file" accept=".pdf,.png,.jpg,.jpeg,.webp" className="hidden" onChange={(e) => upload(e.target.files)} aria-label="Upload Trend Bible" />
+      <div className="flex items-center gap-1.5 text-sm font-bold">
+        <span className={clsx("w-4 h-4 rounded-full text-[10px] text-white flex items-center justify-center", tb?.status === "done" ? "bg-emerald-600" : "bg-stone-300")}>✓</span>
+        Trend Bible <span className="font-normal text-xs text-stone-500">(optional)</span>
+      </div>
+      {!tb ? (
+        <p className="text-xs text-stone-600">Not needed to search. Add the season&apos;s forecast to steer the searches.</p>
+      ) : (
+        <p className={clsx("text-xs", tb.status === "failed" ? "text-rose-700" : "text-stone-700")}>
+          {tb.name} · {tb.status === "pending" ? "reading…" : tb.status === "failed" ? `couldn't read it: ${tb.error ?? ""}` : "read"}
+        </p>
+      )}
+      {err && <p className="text-xs text-rose-700">{err}</p>}
+      <div className="flex flex-wrap gap-3">
+        <button type="button" disabled={busy} onClick={() => ref.current?.click()} className="text-xs font-semibold text-blue-700 hover:underline disabled:opacity-50">
+          {busy ? "Uploading…" : tb ? "Replace" : "Upload PDF"}
+        </button>
+        {tb && <button type="button" onClick={remove} className="text-xs font-semibold text-stone-600 hover:underline">Remove</button>}
+        {tb?.notes && <button type="button" onClick={() => setOpen((v) => !v)} className="text-xs font-semibold text-stone-600 hover:underline">{open ? "Hide directions" : "Show directions"}</button>}
+      </div>
+      {open && tb?.notes && <p className="text-xs text-stone-700 whitespace-pre-line bg-stone-50 rounded-lg p-2 mt-1">{tb.notes}</p>}
+    </div>
+  );
+}
+
+// ── Step 3: white-space board ─────────────────────────────────────────────────
+
+interface WsRec {
+  id: number; trend_id: number; kind: "pick" | "near_miss"; position: number; product_name: string; retailer: string | null;
+  url: string; price_usd: number | null; thumbnail_url: string | null; variation_of: string | null; changed: string | null;
+  change_note: string | null; new_type: boolean; how_it_matches: string | null; demand_evidence: string | null; fails: string | null;
+  feedback: { id: number; verdict: string; note: string | null } | null;
+}
+interface ThemeProgress { trend_id: number; name: string; state: string; queries?: number; queries_done?: number; found?: number; to_verify?: number; checked?: number; picks?: number; error?: string }
+interface WsRunOut {
+  id: number; round: number; status: string; progress: { themes?: ThemeProgress[] }; cost_usd: number; searches: number; fetches: number;
+  error: string | null; created_at: string | null; started_at: string | null; finished_at: string | null; recs: WsRec[];
+}
+interface Board {
+  report_id: number; label: string; month: string; team: string;
+  teams: { key: string; label: string; families: string[] }[];
+  themes: (CoverageRow & { examples: string[] })[]; runs: WsRunOut[];
+}
+const STATE_LABEL: Record<string, string> = {
+  queued: "Waiting", planning: "Writing searches", searching: "Searching retailers", checking: "Checking product pages",
+  choosing: "Picking the best 5", done: "Done", failed: "Failed", cancelled: "Cancelled",
+};
+
+function imgSrc(u: string | null): string | null {
+  if (!u) return null;
+  return u.startsWith("/") ? `${API_BASE}${u}` : u;
+}
+
+function BoardStep({ reportId }: { reportId: number }) {
+  const [team, setTeam] = useState<string | null>(null);
+  const [b, setB] = useState<Board | null>(null);
+  const [view, setView] = useState<number | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [openMisses, setOpenMisses] = useState<Record<number, boolean>>({});
+  const [, tick] = useState(0);
+
+  const load = useCallback(async () => {
+    try {
+      const out: Board = await api(`${WS}/reports/${reportId}/board${team ? `?team=${team}` : ""}`);
+      setB(out); setErr(null);
+      if (!team) setTeam(out.team);
+    } catch (e) { setErr(e instanceof Error ? e.message : "Could not load"); }
+  }, [reportId, team]);
+  useEffect(() => { load(); }, [load]);
+  const inFlight = b?.runs.find((r) => r.status === "queued" || r.status === "running") ?? null;
+  useEffect(() => {
+    if (!inFlight) return;
+    const t1 = setInterval(load, 4000);
+    const t2 = setInterval(() => tick((x) => x + 1), 1000);
+    return () => { clearInterval(t1); clearInterval(t2); };
+  }, [inFlight?.id, load]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const finished = (b?.runs ?? []).filter((r) => r.status === "done" || (r.recs.length > 0 && r.status !== "running"));
+  const newest = finished.length ? finished[finished.length - 1] : null;
+  const lastNewest = useRef<number | null>(null);
+  useEffect(() => {
+    if ((newest?.id ?? null) !== lastNewest.current) { lastNewest.current = newest?.id ?? null; setView(newest?.id ?? null); }
+  }, [newest?.id]);
+  const active = finished.find((r) => r.id === view) ?? newest;
+  const roundNo = new Map(finished.map((r, i) => [r.id, i + 1]));
+
+  async function start() {
+    if (!b) return;
+    setStarting(true); setErr(null);
+    try { await api(`${WS}/reports/${reportId}/runs`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ team: b.team }) }); await load(); }
+    catch (e) { setErr(e instanceof Error ? e.message : "Could not start"); }
+    finally { setStarting(false); }
+  }
+  async function cancel(id: number) {
+    if (!confirm("Cancel this search? Anything already spent on it stays in Costs.")) return;
+    await api(`${WS}/ws-runs/${id}/cancel`, { method: "POST" }).catch(() => null);
+    load();
+  }
+  async function del(r: WsRunOut) {
+    if (!confirm(`Delete Round ${roundNo.get(r.id)} and its products? Your Good / Bad marks are kept.`)) return;
+    await api(`${WS}/ws-runs/${r.id}`, { method: "DELETE" }).catch((e) => setErr(e instanceof Error ? e.message : "Could not delete"));
+    load();
+  }
+  async function mark(rec: WsRec, verdict: "good" | "bad", note: string | null) {
+    try {
+      await api(`${WS}/ws-recs/${rec.id}/feedback`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ verdict, note }) });
+      load();
+    } catch (e) { setErr(e instanceof Error ? e.message : "Could not save"); }
+  }
+
+  if (!b) return <p className="text-sm text-stone-500">{err ?? "Loading…"}</p>;
+  const picks = active ? active.recs.filter((x) => x.kind === "pick") : [];
+  const rated = picks.filter((x) => x.feedback).length;
+  const elapsed = inFlight?.started_at ? Math.max(0, Math.round((Date.now() - new Date(/[zZ]|[+-]\d\d:\d\d$/.test(inFlight.started_at) ? inFlight.started_at : inFlight.started_at + "Z").getTime()) / 1000)) : 0;
+  const themesTotal = inFlight?.progress?.themes?.length ?? b.themes.length;
+  const themesDone = inFlight?.progress?.themes?.filter((t) => ["done", "failed", "cancelled"].includes(t.state)).length ?? 0;
+
+  return (
+    <div className="space-y-4">
+      <div className="bg-white border border-stone-200 rounded-2xl p-4 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div role="tablist" aria-label="Teams" className="flex flex-wrap gap-1 border border-stone-200 rounded-xl p-1">
+            {b.teams.map((t) => (
+              <button key={t.key} type="button" role="tab" aria-selected={t.key === b.team} onClick={() => { setTeam(t.key); setB(null); }}
+                      className={clsx("px-3.5 py-2 rounded-lg text-sm", t.key === b.team ? "bg-stone-900 text-white font-semibold" : "text-stone-600 hover:bg-stone-100 font-medium")}>
+                {t.label} <span className={clsx("text-xs", t.key === b.team ? "text-stone-300" : "text-stone-500")}>· {t.families.join(", ")}</span>
+              </button>
+            ))}
+          </div>
+          <div className="flex flex-col items-stretch gap-1.5">
+            <button type="button" onClick={start} disabled={starting || !!inFlight}
+                    className="h-12 px-6 rounded-xl bg-stone-900 text-white text-base font-bold hover:bg-stone-700 disabled:opacity-60">
+              {inFlight ? "Finding products…" : starting ? "Starting…" : finished.length ? "Find More Products" : "Find Products"}
+            </button>
+            {active && picks.length > 0 && (
+              <div className="flex items-center gap-2 text-[11px] text-stone-600">
+                <div className="flex-1 h-1.5 rounded-full bg-stone-200 overflow-hidden" aria-hidden="true">
+                  <div className="h-full rounded-full bg-emerald-600" style={{ width: `${Math.round((100 * rated) / picks.length)}%` }} />
+                </div>
+                <span className="whitespace-nowrap">Round {roundNo.get(active.id)}: {rated} of {picks.length} rated</span>
+              </div>
+            )}
+          </div>
+        </div>
+        <p className="text-xs text-stone-500">
+          {b.themes.length} approved theme{b.themes.length === 1 ? "" : "s"}, up to 5 products each. Price band and AI prompt are {b.teams.find((t) => t.key === b.team)?.label}&apos;s settings from Aldi Trends.
+        </p>
+        {finished.length > 0 && (
+          <div role="tablist" aria-label="Rounds" className="flex flex-wrap gap-2">
+            {finished.map((r) => {
+              const on = r.id === active?.id;
+              const n = r.recs.filter((x) => x.kind === "pick").length;
+              const todo = r.recs.filter((x) => x.kind === "pick" && !x.feedback).length;
+              return (
+                <div key={r.id} className={clsx("inline-flex items-stretch rounded-xl overflow-hidden border", on ? "bg-stone-900 border-stone-900 text-white" : "bg-white border-stone-300")}>
+                  <button type="button" role="tab" aria-selected={on} onClick={() => setView(r.id)} className="flex flex-col items-start px-3.5 py-2 text-left">
+                    <span className="text-sm font-semibold">Round {roundNo.get(r.id)}{r.id === newest?.id && finished.length > 1 && <span className="ml-1.5 px-1.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">New</span>}</span>
+                    <span className={clsx("text-xs", on ? "text-stone-300" : todo ? "text-blue-700 font-semibold" : "text-stone-500")}>{n} products · {todo ? `${todo} to review` : "all rated"} · ${r.cost_usd.toFixed(2)}</span>
+                  </button>
+                  <button type="button" onClick={() => del(r)} aria-label={`Delete Round ${roundNo.get(r.id)}`} title={`Delete Round ${roundNo.get(r.id)}`}
+                          className={clsx("w-9 text-lg border-l", on ? "border-stone-700 text-stone-200 hover:bg-stone-800" : "border-stone-200 text-stone-500 hover:bg-red-50 hover:text-red-700")}>×</button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {err && <div className="bg-rose-50 border border-rose-200 text-rose-800 text-sm rounded-xl px-4 py-3">{err}</div>}
+
+      {inFlight && (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50 p-5 space-y-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h4 className="text-base font-bold text-stone-900">Finding white-space products · {themesDone} of {themesTotal} themes done</h4>
+            <span className="text-xs text-stone-600 tabular-nums">{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, "0")} so far · about 2 minutes per theme, 3 at a time</span>
+          </div>
+          <div className="h-2 rounded-full bg-amber-200 overflow-hidden"><div className="h-full rounded-full bg-amber-600 transition-all" style={{ width: `${Math.max(4, Math.round((100 * themesDone) / Math.max(1, themesTotal)))}%` }} /></div>
+          <ul className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {(inFlight.progress?.themes ?? []).map((t) => (
+              <li key={t.trend_id} className="bg-white border border-amber-200 rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-sm">
+                <span className="font-semibold text-stone-900 truncate">{t.name}</span>
+                <span className={clsx("text-xs whitespace-nowrap", t.state === "done" ? "text-emerald-800 font-semibold" : t.state === "failed" ? "text-rose-700" : "text-amber-900")}>
+                  {STATE_LABEL[t.state] ?? t.state}
+                  {t.state === "searching" && t.queries ? ` · ${t.queries_done ?? 0}/${t.queries}` : ""}
+                  {t.state === "checking" && t.to_verify ? ` · ${t.checked ?? 0}/${t.to_verify}` : ""}
+                  {t.state === "done" ? ` · ${t.picks ?? 0} found` : ""}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <div className="flex justify-end">
+            <button type="button" onClick={() => cancel(inFlight.id)} className="h-9 px-3.5 rounded-lg border border-stone-300 bg-white text-sm font-medium hover:bg-stone-100">Cancel</button>
+          </div>
+        </div>
+      )}
+
+      {!active && !inFlight && (
+        <div className="bg-white border border-stone-200 rounded-2xl p-6 text-sm text-stone-600">
+          Find Products searches each approved theme for up to 5 products {b.teams.find((t) => t.key === b.team)?.label} could develop for ALDI: mostly new versions of ALDI&apos;s own {b.label} products.
+        </div>
+      )}
+
+      {active && b.themes.map((t) => {
+        const tp = active.recs.filter((x) => x.trend_id === t.trend_id && x.kind === "pick");
+        const tm = active.recs.filter((x) => x.trend_id === t.trend_id && x.kind === "near_miss");
+        const status = active.progress?.themes?.find((x) => x.trend_id === t.trend_id);
+        return (
+          <section key={t.trend_id} aria-label={t.theme} className="bg-white border border-stone-200 rounded-2xl p-5 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <h4 className="text-lg font-extrabold text-stone-900">{t.theme}</h4>
+                  <span className={clsx("px-2.5 py-0.5 rounded-full text-xs font-bold", RESULT_STYLE[t.result])}>{t.result === "thin" ? "Thin season" : RESULT_LABEL[t.result]}</span>
+                </div>
+                {t.reason && <p className="text-sm text-stone-600 italic">{t.reason}</p>}
+                <p className="text-xs text-stone-500">In ALDI&apos;s range: {t.aldi_match}</p>
+              </div>
+              {t.examples.length > 0 && (
+                <div className="flex gap-1.5" aria-label="In-store examples">
+                  {t.examples.map((u) => (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img key={u} src={`${API_BASE}${u}`} alt="In-store example" title="Seen in store" className="w-12 h-12 rounded-lg object-cover bg-stone-100" />
+                  ))}
+                </div>
+              )}
+            </div>
+            {t.search_ideas.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">{t.search_ideas.map((s) => <span key={s} className="px-2.5 py-0.5 rounded-full bg-stone-900 text-white text-xs font-semibold">{s}</span>)}</div>
+            )}
+            {tp.length === 0 ? (
+              <p className="text-sm text-stone-500">{status?.state === "failed" ? `The search for this theme failed: ${status.error ?? ""}` : "No product met every criterion for this theme this round."}</p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                {tp.map((x) => <WsCard key={x.id} x={x} onMark={mark} />)}
+              </div>
+            )}
+            {tm.length > 0 && (
+              <div className="space-y-2">
+                <button type="button" onClick={() => setOpenMisses((o) => ({ ...o, [t.trend_id]: !o[t.trend_id] }))} className="text-xs font-semibold text-stone-600 hover:text-stone-900">
+                  {openMisses[t.trend_id] ? "▾" : "▸"} {tm.length} near miss{tm.length === 1 ? "" : "es"} · close calls; a Good tells the next round you&apos;d take it anyway
+                </button>
+                {openMisses[t.trend_id] && (
+                  <ul className="space-y-1.5">
+                    {tm.map((x) => (
+                      <li key={x.id} className="flex flex-wrap items-center gap-2 border border-stone-200 rounded-lg px-3 py-2 text-sm">
+                        <a href={x.url} target="_blank" rel="noopener noreferrer" className="font-semibold text-blue-700 hover:underline">{x.product_name}</a>
+                        <span className="text-stone-600">{x.retailer}{x.price_usd != null ? ` · $${x.price_usd.toFixed(0)}` : ""}</span>
+                        {x.fails && <span className="text-xs text-stone-500">missed: {x.fails}</span>}
+                        <span className="ml-auto flex gap-1.5"><Verdict x={x} onMark={mark} /></span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
+function Verdict({ x, onMark }: { x: WsRec; onMark: (x: WsRec, v: "good" | "bad", note: string | null) => void }) {
+  const v = x.feedback?.verdict;
+  return (
+    <>
+      <button type="button" aria-pressed={v === "good"} onClick={() => v !== "good" && onMark(x, "good", x.feedback?.note ?? null)}
+              className={clsx("h-8 px-3 rounded-lg text-xs font-medium border", v === "good" ? "bg-emerald-600 border-emerald-600 text-white" : "bg-white border-stone-300 hover:bg-emerald-50")}>👍 Good</button>
+      <button type="button" aria-pressed={v === "bad"} onClick={() => v !== "bad" && onMark(x, "bad", x.feedback?.note ?? null)}
+              className={clsx("h-8 px-3 rounded-lg text-xs font-medium border", v === "bad" ? "bg-rose-600 border-rose-600 text-white" : "bg-white border-stone-300 hover:bg-rose-50")}>👎 Bad</button>
+    </>
+  );
+}
+
+function WsCard({ x, onMark }: { x: WsRec; onMark: (x: WsRec, v: "good" | "bad", note: string | null) => void }) {
+  const [note, setNote] = useState(x.feedback?.note ?? "");
+  useEffect(() => { setNote(x.feedback?.note ?? ""); }, [x.feedback?.note]);
+  const src = imgSrc(x.thumbnail_url);
+  const v = x.feedback?.verdict;
+  return (
+    <article className={clsx("rounded-xl border p-2.5 flex flex-col gap-1.5", v === "good" ? "border-emerald-300" : v === "bad" ? "border-rose-300 opacity-75" : "border-stone-200")}>
+      <div className="relative h-32 rounded-lg bg-stone-100 overflow-hidden">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        {src && <img src={src} alt={x.product_name} className="w-full h-full object-cover" />}
+        {x.new_type && <span className="absolute top-1.5 right-1.5 px-2 py-0.5 rounded-full bg-violet-700 text-white text-[10px] font-bold">New product type</span>}
+        {!x.feedback && <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-full bg-blue-50 text-blue-700 text-[10px] font-semibold">To review</span>}
+      </div>
+      <a href={x.url} target="_blank" rel="noopener noreferrer" className="text-sm font-semibold text-blue-700 hover:underline leading-snug">{x.product_name}</a>
+      <span className="text-xs"><strong>{x.retailer ?? new URL(x.url).hostname}</strong>{x.price_usd != null ? ` · $${x.price_usd.toFixed(2)}` : ""}</span>
+      {x.new_type ? (
+        <span className="text-[11px] bg-violet-50 text-violet-900 rounded-lg px-2 py-1.5 leading-snug">Not a version of an ALDI product: a new type for this category{x.change_note ? ` · ${x.change_note}` : ""}</span>
+      ) : (
+        <span className="text-[11px] bg-stone-100 rounded-lg px-2 py-1.5 leading-snug">
+          <span className="text-stone-500">Variation of</span> {x.variation_of}<br />
+          <span className="text-stone-500">Changed:</span> <strong>{x.change_note || x.changed}</strong>
+        </span>
+      )}
+      {x.how_it_matches && <span className="text-[11px] text-stone-600 leading-snug">{x.how_it_matches}</span>}
+      <div className="flex flex-wrap gap-1.5 pt-0.5"><Verdict x={x} onMark={onMark} /></div>
+      {x.feedback && (
+        <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Why? (optional, press Enter)" aria-label="Reason"
+               onKeyDown={(e) => { if (e.key === "Enter" && v) onMark(x, v as "good" | "bad", note); }}
+               onBlur={() => { if (v && note !== (x.feedback?.note ?? "")) onMark(x, v as "good" | "bad", note); }}
+               className="text-xs border border-stone-300 rounded-md px-2 py-1" />
+      )}
+    </article>
   );
 }
