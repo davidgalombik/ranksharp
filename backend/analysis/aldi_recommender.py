@@ -340,7 +340,7 @@ VERIFIED CANDIDATES (each page was opened; facts are from the page)
       "element_refs": [{{"upload_id": <int>, "element_id": "E4"}}],   // 1–3 elements from the digest this product echoes, images first
       "how_it_matches": "<1–2 sentences on the specific shared attributes: material, colour, finish, form, function>",
       "demand_evidence": "<the label / rating / other signal, in a few words>",
-      "material_family": {family_enum}
+      "material_family": {family_enum}{pick_extra}
     }}
   ],
   "near_misses": [ {{"candidate_id": <id>, "fails": "<criterion>", "note": "<under 20 words>"}} ]
@@ -645,6 +645,9 @@ class RunContext:
         # (Phase 5 rotation: Try Again widens the search instead of circling).
         self.searched_retailers = searched_retailers or {}
         self.previous_queries = previous_queries
+        # Cost-ledger reference for every model call of this run; White Space
+        # rounds set "ws_run" so their costs never mix with ALDI Trends runs.
+        self.ref_type = "aldi_run"
         self.fast_model = settings.aldi_recommend_fast_model
         self.search_model = settings.aldi_recommend_search_model
         self.strong_model = settings.aldi_recommend_model
@@ -653,6 +656,8 @@ class RunContext:
 
     @property
     def material_scope(self) -> str:
+        if self.kind == "whitespace" and self.team == "fragrance":
+            return "Product scope for this team: candles and home fragrance only."
         if self.kind == "fragrance":
             return "Product scope for this team: candles and fragrances only (see the categories below)."
         fams = ", ".join(self.team_cfg["families"])
@@ -787,7 +792,7 @@ async def plan_queries(ctx: RunContext, n: int, hints: Optional[list[str]] = Non
     body = {"model": ctx.fast_model, "max_tokens": MAX_TOKENS, "messages": [{"role": "user", "content": prompt}]}
     raw = None
     for attempt in (1, 2):
-        data = await messages_create(body, feature="aldi_recommend_plan", ref_type="aldi_run", ref_id=ctx.run_id)
+        data = await messages_create(body, feature="aldi_recommend_plan", ref_type=ctx.ref_type, ref_id=ctx.run_id)
         text_out = response_text(data)
         try:
             raw = parse_json(text_out)
@@ -843,7 +848,7 @@ async def discover(ctx: RunContext, queries: list[dict], on_query_done=None) -> 
                 "messages": [{"role": "user", "content": ctx.text["discover"].format(query=q["query"])}],
             }
             try:
-                data = await messages_create(body, feature="aldi_recommend_search", ref_type="aldi_run", ref_id=ctx.run_id)
+                data = await messages_create(body, feature="aldi_recommend_search", ref_type=ctx.ref_type, ref_id=ctx.run_id)
             except Exception as exc:  # noqa: BLE001
                 log.warning("aldi_recommend_search_failed", run_id=ctx.run_id, query=q["query"], error=str(exc))
                 return []
@@ -907,7 +912,7 @@ async def rank(ctx: RunContext, candidates: list[dict], k: int) -> list[dict]:
     )
     data = await messages_create(
         {"model": ctx.fast_model, "max_tokens": MAX_TOKENS, "messages": [{"role": "user", "content": prompt}]},
-        feature="aldi_recommend_rank", ref_type="aldi_run", ref_id=ctx.run_id,
+        feature="aldi_recommend_rank", ref_type=ctx.ref_type, ref_id=ctx.run_id,
     )
     try:
         order = parse_json(response_text(data))
@@ -959,7 +964,7 @@ async def verify(ctx: RunContext, candidates: list[dict], on_checked=None) -> di
                     "messages": [{"role": "user", "content": ctx.text["verify"].format(url=c["url"])}],
                 }
                 try:
-                    data = await messages_create(body, feature="aldi_recommend_fetch", ref_type="aldi_run", ref_id=ctx.run_id)
+                    data = await messages_create(body, feature="aldi_recommend_fetch", ref_type=ctx.ref_type, ref_id=ctx.run_id)
                     break
                 except ClaudeRawError as exc:
                     if exc.status == 400 and "web_fetch" in exc.body:
@@ -1023,6 +1028,11 @@ def _sanitise_facts(facts: dict, meta: dict, kind: str = "storage") -> dict:
     out["image_url"] = img if img.startswith(("http", "/")) else None
     out["description"] = (str(facts.get("description") or "").strip()[:600]) or None
     out["in_stock"] = facts.get("in_stock") if isinstance(facts.get("in_stock"), bool) else None
+    if kind == "whitespace":
+        # In-store White Space (2026-11-30): what the product is, and whether
+        # it is a candle / home fragrance (those go to the Fragrance tab).
+        out["product_type"] = (str(facts.get("product_type")).strip()[:80] if facts.get("product_type") else None)
+        out["is_candle_or_fragrance"] = bool(facts.get("is_candle_or_fragrance"))
     out["families"] = mf.families_for(out["materials"] + ([out["primary_material"]] if out["primary_material"] else []))
     out["primary_family"] = mf.family_of(out["primary_material"]) if out["primary_material"] else None
     if kind == "fragrance":
@@ -1093,13 +1103,13 @@ async def select(ctx: RunContext, verified: list[dict], n: int, fixed: Optional[
     user = SELECT_USER.format(
         digest_block=ctx.digest_block(with_elements=True), candidate_block=_candidate_block(ctx, verified),
         exclusion_block=ctx.exclusion_block(), feedback_block=ctx.feedback_block(), approved_block=ctx.approved_block(),
-        fixed_block=fixed_block, family_enum=ctx.text["family_enum"],
+        fixed_block=fixed_block, family_enum=ctx.text["family_enum"], pick_extra=ctx.text.get("pick_extra", ""),
         n=n, gap_note=gap_note,
     )
     data = await messages_create(
         {"model": ctx.strong_model, "max_tokens": MAX_TOKENS, "system": system,
          "messages": [{"role": "user", "content": user}]},
-        feature="aldi_recommend_select", ref_type="aldi_run", ref_id=ctx.run_id,
+        feature="aldi_recommend_select", ref_type=ctx.ref_type, ref_id=ctx.run_id,
     )
     try:
         out = parse_json(response_text(data))
@@ -1161,7 +1171,12 @@ def enforce_rules(ctx: RunContext, picks: list[dict], verified_by_id: dict[int, 
                 reason = "not a candle or fragrance product"
             elif f.get("is_personal_fragrance") and tier == "other":
                 reason = "personal fragrance from a retailer outside our list"
-        elif (f.get("stacks_nests_collapses") or {}).get("claim") in ("none",) and not override:
+        elif ctx.kind == "whitespace" and ctx.team == "fragrance":
+            if not f.get("is_candle_or_fragrance"):
+                reason = "not a candle or home fragrance product"
+        elif ctx.kind == "whitespace" and f.get("is_candle_or_fragrance") and getattr(ctx, "ws_fragrance_tab", False):
+            reason = "candle or home fragrance product (it belongs on the Fragrance tab)"
+        elif ctx.kind != "whitespace" and (f.get("stacks_nests_collapses") or {}).get("claim") in ("none",) and not override:
             reason = "does not stack, nest or collapse"
         else:
             pf = f.get("primary_family")

@@ -1077,3 +1077,88 @@ class WsRangeItem(Base):
     pattern: Mapped[str] = mapped_column(String(120), nullable=False, default="")
     theme: Mapped[str] = mapped_column(String(120), nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class WsTrendBible(Base):
+    """Optional Trend Bible upload for a month (2026-11-30). Its directions
+    are read once into `notes` and steer the white-space search."""
+    __tablename__ = "ws_trend_bibles"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    month: Mapped[str] = mapped_column(String(7), nullable=False, index=True)
+    filename: Mapped[str] = mapped_column(String(300), nullable=False)
+    display_name: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="pending")      # pending | done | failed
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class WsRun(Base):
+    """One round of the white-space search for a category report and team:
+    every approved theme searched, up to 5 products each (2026-11-30)."""
+    __tablename__ = "ws_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    report_id: Mapped[int] = mapped_column(ForeignKey("ws_reports.id", ondelete="CASCADE"), nullable=False, index=True)
+    team: Mapped[str] = mapped_column(String(20), nullable=False)
+    round: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(16), default="queued")      # queued | running | done | failed | cancelled
+    progress: Mapped[Optional[dict]] = mapped_column(JSON, default=dict, nullable=True)
+    stats: Mapped[dict] = mapped_column(JSON, default=dict)
+    cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    searches: Mapped[int] = mapped_column(Integer, default=0)
+    fetches: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class WsRec(Base):
+    """A product found for one theme in a round: a pick or a near miss."""
+    __tablename__ = "ws_recs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("ws_runs.id", ondelete="CASCADE"), nullable=False, index=True)
+    report_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    team: Mapped[str] = mapped_column(String(20), nullable=False)
+    trend_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    theme_name: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    kind: Mapped[str] = mapped_column(String(12), default="pick")           # pick | near_miss
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    product_name: Mapped[str] = mapped_column(String(300), nullable=False)
+    retailer: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    retailer_tier: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    price_usd: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    thumbnail: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True)
+    thumbnail_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    variation_of: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    changed: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)    # pattern | colour | material | finish | form | new product type
+    change_note: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    new_type: Mapped[bool] = mapped_column(Boolean, default=False)
+    how_it_matches: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    demand_evidence: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    fails: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class WsFeedback(Base):
+    """One Good / Bad judgment per product; survives deleting the round."""
+    __tablename__ = "ws_feedback"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    rec_id: Mapped[Optional[int]] = mapped_column(ForeignKey("ws_recs.id", ondelete="SET NULL"), nullable=True, index=True)
+    report_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    team: Mapped[str] = mapped_column(String(20), nullable=False)
+    trend_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    verdict: Mapped[str] = mapped_column(String(8), nullable=False)         # good | bad
+    note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    product_name: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    retailer: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    kind: Mapped[Optional[str]] = mapped_column(String(12), nullable=True)
+    fails: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

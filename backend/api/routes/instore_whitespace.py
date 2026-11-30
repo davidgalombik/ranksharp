@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from analysis.whitespace import CATEGORIES, GAP_KINDS, RESULTS, file_to_pages
 from api.routes.instore_trends import list_sets
 from database.db import get_db
-from database.models import WsMonth, WsRangeItem, WsRangeUpload, WsReport
+from database.models import WsMonth, WsRangeItem, WsRangeUpload, WsRec, WsReport, WsRun
 
 router = APIRouter()
 
@@ -107,7 +107,15 @@ async def _summary(db: AsyncSession, r: WsReport) -> dict:
         "coverage_status": r.coverage_status, "coverage_error": r.coverage_error,
         "coverage_counts": _counts(r.coverage),
         "gaps_approved_at": r.gaps_approved_at.isoformat() if r.gaps_approved_at else None,
+        **(await _ws_progress(db, r.id)),
     }
+
+
+async def _ws_progress(db: AsyncSession, report_id: int) -> dict:
+    """Step 3 at a glance for the month card: rounds, picks, anything running."""
+    runs = (await db.execute(select(WsRun.status).where(WsRun.report_id == report_id))).scalars().all()
+    picks = (await db.execute(select(WsRec.id).where(WsRec.report_id == report_id, WsRec.kind == "pick"))).scalars().all()
+    return {"ws_rounds": len(runs), "ws_picks": len(picks), "ws_running": any(x in ("queued", "running") for x in runs)}
 
 
 async def _detail(db: AsyncSession, r: WsReport) -> dict:
@@ -146,6 +154,7 @@ async def get_month(month: str, db: AsyncSession = Depends(get_db)):
     _month_ok(month)
     reports = await _get_reports(db, month)
     return {"month": month, "analysis": await _resolve_analysis(db, month),
+            "trend_bible": await _trend_bible_out(db, month),
             "reports": [await _summary(db, r) for r in reports]}
 
 
@@ -394,3 +403,239 @@ async def approve_gaps(report_id: int, db: AsyncSession = Depends(get_db)):
     r.gaps_approved_at = datetime.utcnow()
     await db.commit()
     return await _detail(db, r)
+
+
+# ── Step 3: white-space board (2026-11-30) ───────────────────────────────────
+
+from sqlalchemy import desc as sa_desc, func as sa_func  # noqa: E402
+
+from analysis.aldi_recommender import TEAMS  # noqa: E402
+from analysis.ws_recommend import WS_TEAMS  # noqa: E402
+from database.models import (  # noqa: E402
+    InStoreCatalogueItem, InStoreTrendExample, WsFeedback, WsRec, WsRun, WsTrendBible,
+)
+
+WS_QUEUE_TIMEOUT_MIN = 10
+WS_STUCK_TIMEOUT_MIN = 45      # a round searches several themes, so it runs longer than an ALDI Trends run
+
+
+def _expire(run: WsRun, now: datetime) -> bool:
+    start = run.started_at or run.created_at
+    if run.status == "queued" and run.created_at and (now - run.created_at).total_seconds() > WS_QUEUE_TIMEOUT_MIN * 60:
+        run.error = f"No worker picked this round up within {WS_QUEUE_TIMEOUT_MIN} minutes, so it was cancelled."
+    elif run.status == "running" and start and (now - start).total_seconds() > WS_STUCK_TIMEOUT_MIN * 60:
+        run.error = f"Stopped responding after {WS_STUCK_TIMEOUT_MIN} minutes, so it was cancelled."
+    else:
+        return False
+    run.status, run.finished_at = "cancelled", now
+    return True
+
+
+def _rec_out(r: WsRec, fb: Optional[WsFeedback]) -> dict:
+    return {
+        "id": r.id, "trend_id": r.trend_id, "kind": r.kind, "position": r.position, "product_name": r.product_name,
+        "retailer": r.retailer, "url": r.url, "price_usd": r.price_usd,
+        "thumbnail_url": f"/api/instore-whitespace/ws-recs/{r.id}/thumbnail" if r.thumbnail else r.thumbnail_url,
+        "variation_of": r.variation_of, "changed": r.changed, "change_note": r.change_note, "new_type": r.new_type,
+        "how_it_matches": r.how_it_matches, "demand_evidence": r.demand_evidence, "fails": r.fails,
+        "feedback": {"id": fb.id, "verdict": fb.verdict, "note": fb.note} if fb else None,
+    }
+
+
+@router.get("/reports/{report_id}/board")
+async def get_board(report_id: int, team: Optional[str] = None, db: AsyncSession = Depends(get_db)):
+    r = await _report(db, report_id)
+    teams = WS_TEAMS.get(r.category, ["sapana", "adrah"])
+    team = team if team in teams else teams[0]
+    runs = (await db.execute(select(WsRun).where(WsRun.report_id == report_id, WsRun.team == team)
+                             .order_by(WsRun.round))).scalars().all()
+    now = datetime.utcnow()
+    if any([_expire(x, now) for x in runs]):
+        await db.commit()
+    recs = (await db.execute(select(WsRec.id, WsRec.run_id).where(WsRec.report_id == report_id, WsRec.team == team))).all()
+    rec_rows = (await db.execute(select(WsRec).where(WsRec.report_id == report_id, WsRec.team == team)
+                                 .order_by(WsRec.trend_id, WsRec.kind, WsRec.position))).scalars().all() if recs else []
+    fbs = (await db.execute(select(WsFeedback).where(WsFeedback.report_id == report_id, WsFeedback.team == team)
+                            .order_by(WsFeedback.id))).scalars().all()
+    fb_by_rec = {f.rec_id: f for f in fbs if f.rec_id}
+    by_run: dict[int, list] = {}
+    for x in rec_rows:
+        by_run.setdefault(x.run_id, []).append(_rec_out(x, fb_by_rec.get(x.id)))
+    themes = [t for t in (r.coverage or []) if t.get("on")]
+    # Up to 4 in-store example photos per theme, as evidence.
+    examples: dict[int, list[int]] = {}
+    ids = [t["trend_id"] for t in themes]
+    if ids:
+        ex = (await db.execute(
+            select(InStoreTrendExample.trend_id, InStoreTrendExample.item_id)
+            .join(InStoreCatalogueItem, InStoreCatalogueItem.id == InStoreTrendExample.item_id)
+            .where(InStoreTrendExample.trend_id.in_(ids), InStoreCatalogueItem.cropped_file_path.isnot(None))
+            .order_by(InStoreTrendExample.trend_id, sa_desc(InStoreTrendExample.relevance_score)))).all()
+        for tid, iid in ex:
+            if len(examples.setdefault(tid, [])) < 4:
+                examples[tid].append(iid)
+    return {
+        "report_id": r.id, "category": r.category, "label": CATEGORIES[r.category]["label"], "month": r.month,
+        "gaps_approved_at": r.gaps_approved_at.isoformat() if r.gaps_approved_at else None,
+        "team": team,
+        "teams": [{"key": k, "label": TEAMS[k]["label"],
+                   "families": (["candles"] if k == "fragrance" else TEAMS[k]["families"])} for k in teams],
+        "themes": [{**t, "examples": [f"/api/instore-catalogue/items/{i}/image" for i in examples.get(t["trend_id"], [])]}
+                   for t in themes],
+        "runs": [{"id": x.id, "round": x.round, "status": x.status, "progress": x.progress or {}, "stats": {k: v for k, v in (x.stats or {}).items() if k != "queries"},
+                  "cost_usd": round(float(x.cost_usd or 0), 2), "searches": x.searches, "fetches": x.fetches, "error": x.error,
+                  "created_at": x.created_at.isoformat() if x.created_at else None,
+                  "started_at": x.started_at.isoformat() if x.started_at else None,
+                  "finished_at": x.finished_at.isoformat() if x.finished_at else None,
+                  "recs": by_run.get(x.id, [])} for x in runs],
+    }
+
+
+class RunBody(BaseModel):
+    team: str
+
+
+@router.post("/reports/{report_id}/runs", status_code=202)
+async def start_round(report_id: int, body: RunBody, db: AsyncSession = Depends(get_db)):
+    r = await _report(db, report_id)
+    teams = WS_TEAMS.get(r.category, [])
+    if body.team not in teams:
+        raise HTTPException(status_code=400, detail=f"team must be one of {teams}")
+    if not r.gaps_approved_at:
+        raise HTTPException(status_code=409, detail="Approve the gaps (step 2) first.")
+    if not any(t.get("on") for t in r.coverage or []):
+        raise HTTPException(status_code=409, detail="No themes are switched on in step 2.")
+    runs = (await db.execute(select(WsRun).where(WsRun.report_id == report_id, WsRun.team == body.team))).scalars().all()
+    now = datetime.utcnow()
+    for x in runs:
+        _expire(x, now)
+    if any(x.status in ("queued", "running") for x in runs):
+        await db.commit()
+        raise HTTPException(status_code=409, detail="A search is already running for this team.")
+    run = WsRun(report_id=report_id, team=body.team, round=max([x.round for x in runs] or [0]) + 1, status="queued")
+    db.add(run)
+    await db.commit()
+    from tasks.ws_tasks import run_ws_round
+    try:
+        run_ws_round.delay(run.id)
+    except Exception as exc:  # noqa: BLE001
+        run.status, run.error = "failed", f"Could not queue the search: {exc}"
+        await db.commit()
+        raise HTTPException(status_code=503, detail="Worker queue unavailable — try again in a minute")
+    return {"id": run.id, "round": run.round, "status": run.status}
+
+
+@router.post("/ws-runs/{run_id}/cancel")
+async def cancel_round(run_id: int, db: AsyncSession = Depends(get_db)):
+    run = await db.get(WsRun, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Round not found")
+    if run.status not in ("queued", "running"):
+        raise HTTPException(status_code=409, detail=f"Round is already {run.status}")
+    run.status, run.error, run.finished_at = "cancelled", "Cancelled.", datetime.utcnow()
+    await db.commit()
+    return {"id": run.id, "status": run.status}
+
+
+@router.delete("/ws-runs/{run_id}")
+async def delete_round(run_id: int, db: AsyncSession = Depends(get_db)):
+    """Delete a round and its products; Good / Bad marks are kept (rec_id SET NULL)."""
+    run = await db.get(WsRun, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Round not found")
+    if run.status in ("queued", "running"):
+        raise HTTPException(status_code=409, detail="This round is still running — cancel it first")
+    rec_ids = (await db.execute(select(WsRec.id).where(WsRec.run_id == run_id))).scalars().all()
+    if rec_ids:
+        from sqlalchemy import update as sa_update
+        await db.execute(sa_update(WsFeedback).where(WsFeedback.rec_id.in_(rec_ids)).values(rec_id=None))
+    await db.execute(sa_delete(WsRec).where(WsRec.run_id == run_id))
+    await db.execute(sa_delete(WsRun).where(WsRun.id == run_id))
+    await db.commit()
+    return {"deleted": run_id}
+
+
+class WsFeedbackBody(BaseModel):
+    verdict: str
+    note: Optional[str] = None
+
+
+@router.post("/ws-recs/{rec_id}/feedback")
+async def ws_feedback(rec_id: int, body: WsFeedbackBody, db: AsyncSession = Depends(get_db)):
+    """One Good / Bad per product; a later save updates it."""
+    verdict = (body.verdict or "").strip().lower()
+    if verdict not in ("good", "bad"):
+        raise HTTPException(status_code=400, detail="verdict must be 'good' or 'bad'")
+    r = await db.get(WsRec, rec_id)
+    if not r:
+        raise HTTPException(status_code=404, detail="Product not found")
+    note = (body.note or "").strip()[:1000] or None
+    fb = (await db.execute(select(WsFeedback).where(WsFeedback.rec_id == rec_id).order_by(sa_desc(WsFeedback.id)))).scalars().first()
+    if fb:
+        fb.verdict, fb.note = verdict, note
+    else:
+        fb = WsFeedback(rec_id=rec_id, report_id=r.report_id, team=r.team, trend_id=r.trend_id, verdict=verdict, note=note,
+                        product_name=r.product_name, retailer=r.retailer, url=r.url, kind=r.kind, fails=r.fails)
+        db.add(fb)
+    await db.commit()
+    return {"id": fb.id, "verdict": fb.verdict, "note": fb.note}
+
+
+@router.delete("/ws-feedback/{feedback_id}")
+async def undo_ws_feedback(feedback_id: int, db: AsyncSession = Depends(get_db)):
+    fb = await db.get(WsFeedback, feedback_id)
+    if not fb:
+        raise HTTPException(status_code=404, detail="Feedback not found")
+    await db.delete(fb)
+    await db.commit()
+    return {"deleted": feedback_id}
+
+
+@router.get("/ws-recs/{rec_id}/thumbnail")
+async def ws_thumbnail(rec_id: int, db: AsyncSession = Depends(get_db)):
+    r = await db.get(WsRec, rec_id)
+    if not r or not r.thumbnail:
+        raise HTTPException(status_code=404, detail="No thumbnail")
+    return Response(content=bytes(r.thumbnail), media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+
+# ── Trend Bible (optional) ───────────────────────────────────────────────────
+
+@router.post("/months/{month}/trend-bible", status_code=202)
+async def upload_trend_bible(month: str, file: UploadFile = File(...), db: AsyncSession = Depends(get_db)):
+    _month_ok(month)
+    name = (file.filename or "trend-bible").strip()[:300]
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if ext not in ("pdf", "png", "jpg", "jpeg", "webp"):
+        raise HTTPException(status_code=400, detail="Upload the Trend Bible as a PDF (or an image)")
+    data = await file.read()
+    if len(data) > 60 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Larger than 60 MB")
+    tb = WsTrendBible(month=month, filename=name, display_name=name, data=data, status="pending")
+    db.add(tb)
+    await db.commit()
+    from tasks.ws_tasks import summarise_ws_trend_bible
+    try:
+        summarise_ws_trend_bible.delay(tb.id)
+    except Exception as exc:  # noqa: BLE001
+        tb.status, tb.error = "failed", f"Could not queue: {exc}"
+        await db.commit()
+    return await _trend_bible_out(db, month)
+
+
+@router.delete("/trend-bibles/{tb_id}")
+async def delete_trend_bible(tb_id: int, db: AsyncSession = Depends(get_db)):
+    tb = await db.get(WsTrendBible, tb_id)
+    if not tb:
+        raise HTTPException(status_code=404, detail="Not found")
+    month = tb.month
+    await db.delete(tb)
+    await db.commit()
+    return await _trend_bible_out(db, month)
+
+
+async def _trend_bible_out(db: AsyncSession, month: str) -> Optional[dict]:
+    tb = (await db.execute(select(WsTrendBible.id, WsTrendBible.display_name, WsTrendBible.status, WsTrendBible.notes,
+                                  WsTrendBible.error).where(WsTrendBible.month == month)
+                           .order_by(sa_desc(WsTrendBible.id)))).first()
+    return {"id": tb.id, "name": tb.display_name, "status": tb.status, "notes": tb.notes, "error": tb.error} if tb else None
