@@ -81,6 +81,7 @@ class InStoreReportOut(BaseModel):
     # all countries. Rendered in the header so buyers always know what
     # was analysed.
     months_window: Optional[int] = None
+    period_month: Optional[str] = None
     country: Optional[str] = None
     retailer: Optional[str] = None
     # When the Set in view was actually run (min created_at of its trends).
@@ -143,6 +144,7 @@ class InStoreSetOut(BaseModel):
     generation: int
     run_at: datetime  # when this Set was run (min created_at of its trends)
     months_window: Optional[int] = None
+    period_month: Optional[str] = None  # "YYYY-MM" the Set analysed; None = legacy multi-month
     country: Optional[str] = None
     retailer: Optional[str] = None  # None = all retailers in scope
     trend_count: int
@@ -172,6 +174,7 @@ async def list_sets(db: AsyncSession = Depends(get_db)):
             InStoreTrend.generation,
             func.min(InStoreTrend.created_at).label("run_at"),
             func.max(InStoreTrend.months_window).label("months_window"),
+            func.max(InStoreTrend.period_month).label("period_month"),
             func.max(InStoreTrend.country).label("country"),
             func.max(InStoreTrend.retailer).label("retailer"),
             func.count(InStoreTrend.id).label("trend_count"),
@@ -188,12 +191,13 @@ async def list_sets(db: AsyncSession = Depends(get_db)):
             generation=int(gen),
             run_at=run_at,
             months_window=(int(mw) if mw is not None else None),
+            period_month=(str(pm) if pm else None),
             country=(str(ctry) if ctry else None),
             retailer=(str(rt) if rt else None),
             trend_count=int(tc),
             item_count=int(ic),
         )
-        for rid, gen, run_at, mw, ctry, rt, tc, ic in rows.all()
+        for rid, gen, run_at, mw, pm, ctry, rt, tc, ic in rows.all()
     ]
 
 
@@ -217,6 +221,7 @@ class ScopeCountsOut(BaseModel):
 async def scope_counts(
     country: Optional[str] = None,
     months_window: Optional[int] = Query(default=None, ge=0, le=60),
+    month: Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
     db: AsyncSession = Depends(get_db),
 ):
     # Same predicates as InStoreTrendEngine._load_items so the counts here
@@ -225,7 +230,7 @@ async def scope_counts(
     from config import settings
 
     country = _validate_country(country)
-    lo, hi = _month_range(months_window)
+    lo, hi = _month_range(months_window, month=month)
 
     base = (
         select(InStoreCatalogueImage.retailer, func.count(InStoreCatalogueItem.id))
@@ -248,21 +253,17 @@ async def scope_counts(
     # Which scopes already have a Set — across EVERY week, matching /sets.
     # (Used to look only at the newest report, which would tick West Elm
     # alone while 18 older retailer Sets were live. 2026-09-28)
-    # Matched by the months a Set actually analysed, not the pill it was run
-    # under (2026-12-01): horizons count from the run date, so a "This
-    # month" Set run in November is today's "Last month", and a "Last
-    # month" Set run in September (August) is not. Same rule as the page.
-    q = select(InStoreTrend.retailer, InStoreTrend.months_window, InStoreTrend.created_at).distinct()
+    q = select(InStoreTrend.retailer).distinct()
+    if month:
+        q = q.where(InStoreTrend.period_month == month)
+    else:
+        q = (q.where(InStoreTrend.months_window == months_window)
+             if months_window is not None
+             else q.where(InStoreTrend.months_window.is_(None)))
     q = (q.where(InStoreTrend.country == country)
          if country
          else q.where(InStoreTrend.country.is_(None)))
-    want = _month_range(months_window)
-    have: set[Optional[str]] = set()
-    for ret, w, created in (await db.execute(q)).all():
-        if (w is None) != (months_window is None):
-            continue
-        if w is None or (created is not None and _month_range(w, now=created.replace(tzinfo=None)) == want):
-            have.add(ret)
+    have: set[Optional[str]] = {r for (r,) in (await db.execute(q)).all()}
 
     retailers = [
         ScopeRetailerOut(name=str(name), item_count=int(n), has_set=(str(name) in have))
@@ -274,6 +275,55 @@ async def scope_counts(
         all_retailers_has_set=(None in have),
         retailers=retailers,
     )
+
+
+class MonthCountOut(BaseModel):
+    month: str          # "YYYY-MM"
+    item_count: int     # analysable items (hero/main, embedded) shot that month
+    has_set: bool       # a Set exists for this month at this country + retailer
+
+
+@router.get("/month-counts", response_model=list[MonthCountOut])
+async def month_counts(
+    country: Optional[str] = None,
+    retailer: Optional[str] = None,
+    months: int = Query(default=12, ge=1, le=36),
+    db: AsyncSession = Depends(get_db),
+):
+    """One row per calendar month, newest first, for the month buttons on
+    In-store Trends (2026-12-01): the current month and the `months - 1`
+    before it. Same item predicates as _load_items."""
+    country = _validate_country(country)
+    retailer = (retailer or "").strip() or None
+    now = datetime.utcnow()
+    keys: list[str] = []
+    y, m = now.year, now.month
+    for _ in range(months):
+        keys.append(f"{y:04d}-{m:02d}")
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+    lo = datetime.strptime(keys[-1], "%Y-%m")
+
+    yr = func.extract("year", InStoreCatalogueImage.created_at)
+    mo = func.extract("month", InStoreCatalogueImage.created_at)
+    q = (
+        select(yr, mo, func.count(InStoreCatalogueItem.id))
+        .select_from(InStoreCatalogueItem)
+        .join(InStoreCatalogueImage, InStoreCatalogueItem.image_id == InStoreCatalogueImage.id)
+        .where(InStoreCatalogueItem.embedding.isnot(None))
+        .where(InStoreCatalogueItem.prominence.in_(["hero", "main"]))
+        .where(InStoreCatalogueImage.created_at >= lo)
+    )
+    if country:
+        q = q.where(InStoreCatalogueImage.country == country)
+    if retailer:
+        q = q.where(InStoreCatalogueImage.retailer == retailer)
+    counts = {f"{int(a):04d}-{int(b):02d}": int(n) for a, b, n in (await db.execute(q.group_by(yr, mo))).all()}
+
+    sq = select(InStoreTrend.period_month).distinct().where(InStoreTrend.period_month.in_(keys))
+    sq = sq.where(InStoreTrend.country == country) if country else sq.where(InStoreTrend.country.is_(None))
+    sq = sq.where(InStoreTrend.retailer == retailer) if retailer else sq.where(InStoreTrend.retailer.is_(None))
+    have = {pm for (pm,) in (await db.execute(sq)).all()}
+    return [MonthCountOut(month=k, item_count=counts.get(k, 0), has_set=k in have) for k in keys]
 
 
 # :int converter so sibling static paths (/sets, /scope-counts, /latest)
@@ -314,17 +364,22 @@ async def generate_report(
         description="Restrict to a single retailer's shelf photos (exact match "
                     "on the catalogue's retailer tag). Omit for all retailers.",
     ),
+    month: Optional[str] = Query(
+        default=None, pattern=r"^\d{4}-\d{2}$",
+        description="Analyse exactly this calendar month (YYYY-MM). Overrides months_window.",
+    ),
 ):
     """Trigger a fresh in-store trend analysis."""
     from tasks.analysis_tasks import run_instore_trend_analysis_task
     country = _validate_country(country)
     retailer = (retailer or "").strip() or None
     task = run_instore_trend_analysis_task.apply_async(
-        queue="reports", args=[months_window, country, retailer],
+        queue="reports", args=[None if month else months_window, country, retailer, month],
     )
     return {
         "task_id": task.id, "status": "queued",
-        "months_window": months_window, "country": country, "retailer": retailer,
+        "months_window": None if month else months_window, "month": month,
+        "country": country, "retailer": retailer,
     }
 
 
@@ -343,17 +398,22 @@ async def regenerate_report(
         default=None,
         description="Restrict to a single retailer's shelf photos. Omit for all.",
     ),
+    month: Optional[str] = Query(
+        default=None, pattern=r"^\d{4}-\d{2}$",
+        description="Analyse exactly this calendar month (YYYY-MM). Overrides months_window.",
+    ),
 ):
     """Generate a new generation of trends for the current week (Try Again)."""
     from tasks.analysis_tasks import regenerate_instore_trend_analysis_task
     country = _validate_country(country)
     retailer = (retailer or "").strip() or None
     task = regenerate_instore_trend_analysis_task.apply_async(
-        queue="reports", args=[months_window, country, retailer],
+        queue="reports", args=[None if month else months_window, country, retailer, month],
     )
     return {
         "task_id": task.id, "status": "queued",
-        "months_window": months_window, "country": country, "retailer": retailer,
+        "months_window": None if month else months_window, "month": month,
+        "country": country, "retailer": retailer,
     }
 
 
@@ -629,6 +689,7 @@ async def _build_report_out(
     # to the report row's months_window; country falls back to None
     # (was mixed before the column existed).
     active_window = report.months_window
+    active_period: Optional[str] = trends[0].period_month if trends else None
     active_country: Optional[str] = None
     active_retailer: Optional[str] = None
     if trends:
@@ -744,7 +805,7 @@ async def _build_report_out(
     return InStoreReportOut(
         id=report.id, week_start=report.week_start, title=report.title,
         summary=report.summary, total_items_analysed=report.total_items_analysed,
-        trend_count=len(trends), months_window=active_window, country=active_country,
+        trend_count=len(trends), months_window=active_window, period_month=active_period, country=active_country,
         retailer=active_retailer, set_run_at=set_run_at,
         rising_trends=rising, new_trends=new, declining_trends=declining,
         all_trends=[to_out(t) for t in trends],

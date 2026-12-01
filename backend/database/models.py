@@ -903,6 +903,11 @@ class InStoreTrend(Base):
     # retailers in the country (market-level aggregate). Matches the
     # free-text InStoreCatalogueImage.retailer value. (2026-09-10)
     retailer: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, default=None)
+    # The calendar month this Set analysed, "YYYY-MM" (2026-12-01). In-store
+    # Trends now runs one month at a time; legacy "This month" / "Last
+    # month" Sets are back-filled from their run date, and legacy
+    # multi-month / all-time Sets stay NULL (hidden on the page).
+    period_month: Mapped[Optional[str]] = mapped_column(String(7), nullable=True, default=None, index=True)
     # Buyer-voice momentum for this single store walk. One of:
     # emerging | noted | prominent | strong_focus | shifting. Mirrors the
     # vocabulary on the buying team's trend boards. `status` is derived

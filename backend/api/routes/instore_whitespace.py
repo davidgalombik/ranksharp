@@ -35,7 +35,9 @@ def _month_ok(month: str) -> str:
     return month
 
 
-def _window_label(mw: Optional[int], run_at: Optional[datetime]) -> str:
+def _window_label(mw: Optional[int], run_at: Optional[datetime], period_month: Optional[str] = None) -> str:
+    if period_month:
+        return datetime.strptime(period_month, "%Y-%m").strftime("%b %Y")
     if mw is None:
         return "All time"
     if mw == 0 and run_at:
@@ -50,9 +52,10 @@ def _set_out(s, is_default: bool) -> dict:
         "report_id": s.report_id, "generation": s.generation,
         "run_at": s.run_at.isoformat() if s.run_at else None,
         "country": s.country, "retailer": s.retailer, "months_window": s.months_window,
+        "period_month": s.period_month,
         "trend_count": s.trend_count, "item_count": s.item_count, "is_default": is_default,
         "label": " · ".join([
-            s.country or "All countries", s.retailer or "All retailers", _window_label(s.months_window, s.run_at),
+            s.country or "All countries", s.retailer or "All retailers", _window_label(s.months_window, s.run_at, s.period_month),
             f"run {s.run_at.strftime('%-d %b') if s.run_at else '?'}", f"{s.trend_count} trends",
         ]),
     }
@@ -60,8 +63,8 @@ def _set_out(s, is_default: bool) -> dict:
 
 async def _resolve_analysis(db: AsyncSession, month: str) -> Optional[dict]:
     """The Set this month compares against: the one chosen, else US · all
-    retailers · run in that month · latest Set (falling back to the latest
-    such Set before the month ends, then the latest US Set)."""
+    retailers · the latest Set that analysed that month (falling back to
+    the latest such Set run in or before the month, then the latest US Set)."""
     sets = await list_sets(db)
     row = await db.get(WsMonth, month)
     if row and row.analysis_report_id is not None:
@@ -71,7 +74,8 @@ async def _resolve_analysis(db: AsyncSession, month: str) -> Optional[dict]:
     start = datetime.strptime(month, "%Y-%m")
     end = datetime(start.year + (start.month == 12), start.month % 12 + 1, 1)
     us_all = [s for s in sets if s.country == "US" and not s.retailer and s.run_at]
-    for pool in ([s for s in us_all if start <= s.run_at < end], [s for s in us_all if s.run_at < end], us_all):
+    for pool in ([s for s in us_all if s.period_month == month],
+                 [s for s in us_all if start <= s.run_at < end], [s for s in us_all if s.run_at < end], us_all):
         if pool:
             return _set_out(max(pool, key=lambda s: s.run_at), True)
     return None

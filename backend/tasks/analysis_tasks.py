@@ -275,7 +275,7 @@ def regenerate_fragrance_trend_analysis_all_segments_task(self):
 
 
 @app.task(bind=True, queue="reports")
-def run_instore_trend_analysis_task(self, months_window=None, country=None, retailer=None):
+def run_instore_trend_analysis_task(self, months_window=None, country=None, retailer=None, month=None):
     """Run the in-store catalogue trend clustering + report generation.
 
     `months_window`: None = all uploaded shelf photos ever; integer
@@ -286,19 +286,19 @@ def run_instore_trend_analysis_task(self, months_window=None, country=None, reta
     single store walk.
     """
     asyncio.run(_run_instore_trend_analysis(
-        self, months_window=months_window, country=country, retailer=retailer,
+        self, months_window=months_window, country=country, retailer=retailer, month=month,
     ))
 
 
 @app.task(bind=True, queue="reports")
-def regenerate_instore_trend_analysis_task(self, months_window=None, country=None, retailer=None):
+def regenerate_instore_trend_analysis_task(self, months_window=None, country=None, retailer=None, month=None):
     """Append a new generation to the current in-store trend report (Try Again)."""
     asyncio.run(_run_instore_trend_analysis(
-        self, months_window=months_window, country=country, retailer=retailer,
+        self, months_window=months_window, country=country, retailer=retailer, month=month,
     ))
 
 
-async def _run_instore_trend_analysis(task, months_window=None, country=None, retailer=None):
+async def _run_instore_trend_analysis(task, months_window=None, country=None, retailer=None, month=None):
     from database.db import AsyncSessionLocal, async_engine
     from analysis.instore_trend_engine import InStoreTrendEngine
 
@@ -307,7 +307,7 @@ async def _run_instore_trend_analysis(task, months_window=None, country=None, re
     async with AsyncSessionLocal() as session:
         engine_instance = InStoreTrendEngine(session, task=task)
         report = await engine_instance.regenerate_analysis(
-            months_window=months_window, country=country, retailer=retailer,
+            months_window=months_window, country=country, retailer=retailer, month=month,
         )
         if report:
             log.info(
