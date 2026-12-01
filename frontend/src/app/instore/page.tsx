@@ -1072,23 +1072,6 @@ function InStoreTrendsPageInner() {
         </div>
       )}
 
-      {/* Previous reports */}
-      {reports.length > 1 && (
-        <div className="pt-6 border-t border-stone-200">
-          <h3 className="text-sm font-semibold text-stone-700 mb-3">Previous reports</h3>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {reports.slice(1).map((r) => (
-              <div key={r.id} className="bg-white border border-stone-200 rounded-lg p-3 hover:shadow-sm transition-shadow">
-                <p className="text-xs text-stone-400">
-                  {new Date(r.week_start).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}
-                  {" · "}{r.trend_count} trends
-                </p>
-                <p className="text-sm font-medium text-stone-900 mt-0.5 line-clamp-2">{r.title}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
     </div>
   );
 }
