@@ -46,9 +46,17 @@ from database.models import (
 # 10 shared keyword boosts (+2.0 each) score ~0.025; 50 shared keywords scores
 # ~0.13. So this threshold is a noise floor, not a quality gate. Once the
 # embedding scheme is upgraded to a real semantic encoder, raise this to 0.5+.
+def month_bounds(month: str) -> tuple[datetime, datetime]:
+    """[first day, first day of next month) for a "YYYY-MM" string."""
+    lo = datetime.strptime(month, "%Y-%m")
+    hi = datetime(lo.year + (lo.month == 12), lo.month % 12 + 1, 1)
+    return lo, hi
+
+
 def _month_range(
     months_window: Optional[int],
     now: Optional[datetime] = None,
+    month: Optional[str] = None,
 ) -> tuple[Optional[datetime], Optional[datetime]]:
     """Compute the [lower, upper) bounds on InStoreCatalogueImage.created_at
     for a calendar-month horizon. Returns (None, None) for all-time.
@@ -62,6 +70,9 @@ def _month_range(
                             e.g. Sep 10, N=3 → [Jul 1 00:00, Oct 1 00:00).
       months_window is None (or negative) → (None, None), no filter.
     """
+    if month:
+        # Per-month runs (2026-12-01): exactly that calendar month.
+        return month_bounds(month)
     if months_window is None or months_window < 0:
         return (None, None)
     now = now or datetime.utcnow()
@@ -94,6 +105,18 @@ def _month_range(
         y -= 1
     lo = datetime(y, m, 1)
     return (lo, first_of_next_month)
+
+
+def _legacy_period(months_window: Optional[int], run_at: datetime) -> Optional[str]:
+    """The month a single-month horizon covers when run at `run_at`
+    ("This month" = that month, "Last month" = the month before); None for
+    multi-month / all-time horizons. Mirrors the db.py back-fill."""
+    if months_window not in (0, 1):
+        return None
+    y, m = run_at.year, run_at.month - months_window
+    if m == 0:
+        y, m = y - 1, 12
+    return f"{y:04d}-{m:02d}"
 
 
 RECOMMENDATION_THRESHOLD = 0.02
@@ -220,10 +243,15 @@ class InStoreTrendEngine:
         months_window: Optional[int] = None,
         country: Optional[str] = None,
         retailer: Optional[str] = None,
+        month: Optional[str] = None,
     ) -> Optional[InStoreTrendReport]:
         """Run a fresh in-store trend analysis. Every run is its own report
         row / Set (2026-09-28). Nothing is scheduled — a run only happens
         when a buyer clicks Run or Try again.
+
+        `month` ("YYYY-MM", 2026-12-01) analyses exactly that calendar
+        month's shelf photos and overrides `months_window` — the page now
+        runs one month at a time. The Set is stamped with period_month.
 
         `retailer` scopes to a single store walk (exact match on
         InStoreCatalogueImage.retailer). None = every retailer in scope —
@@ -269,10 +297,17 @@ class InStoreTrendEngine:
         # whenever it ran — not just within the same week. A run at a
         # different scope is free to re-find the same trends; that's how
         # the buying team tracks a trend from visit to visit.
+        if month:
+            months_window = None
+        period_month = month or _legacy_period(months_window, week_start)
+
         def _same_scope(q):
-            q = (q.where(InStoreTrend.months_window == months_window)
-                 if months_window is not None
-                 else q.where(InStoreTrend.months_window.is_(None)))
+            if month:
+                q = q.where(InStoreTrend.period_month == month)
+            else:
+                q = (q.where(InStoreTrend.months_window == months_window)
+                     if months_window is not None
+                     else q.where(InStoreTrend.months_window.is_(None)))
             q = (q.where(InStoreTrend.country == country)
                  if country
                  else q.where(InStoreTrend.country.is_(None)))
@@ -293,13 +328,14 @@ class InStoreTrendEngine:
             previously_found = [r[0] for r in prev_result.all()]
 
         window_label = (
-            f"last {months_window} month{'s' if months_window != 1 else ''}"
+            datetime.strptime(month, "%Y-%m").strftime("%b %Y") if month
+            else f"last {months_window} month{'s' if months_window != 1 else ''}"
             if months_window else "all time"
         )
         scope_label = retailer or country or "all countries"
         self._progress(8, f"Loading in-store items ({scope_label}, {window_label})…")
         items = await self._load_items(
-            months_window=months_window, country=country, retailer=retailer,
+            months_window=months_window, country=country, retailer=retailer, month=month,
         )
         if len(items) < self.min_cluster_size * 2:
             log.warning(
@@ -322,7 +358,7 @@ class InStoreTrendEngine:
         self._progress(35, f"Found {len(clusters)} clusters — sending to Claude…")
         trend_dicts = await self._holistic_analysis(
             clusters, items_by_id, previously_found,
-            months_window=months_window, country=country, retailer=retailer,
+            months_window=months_window, country=country, retailer=retailer, month=month,
         )
         if not trend_dicts:
             log.warning("instore_trend_no_claude_trends")
@@ -338,6 +374,7 @@ class InStoreTrendEngine:
             # Stamp the horizon + country this Set was run against so
             # /sets can label each tab and buyers can tell them apart.
             trend.months_window = months_window
+            trend.period_month = period_month
             trend.country = country
             trend.retailer = retailer
             self.db.add(trend)
@@ -407,6 +444,7 @@ class InStoreTrendEngine:
         months_window: Optional[int] = None,
         country: Optional[str] = None,
         retailer: Optional[str] = None,
+        month: Optional[str] = None,
     ) -> list[dict]:
         """Hero + main items only, with non-null embeddings.
 
@@ -429,7 +467,7 @@ class InStoreTrendEngine:
                 )
             )
         )
-        lo, hi = _month_range(months_window)
+        lo, hi = _month_range(months_window, month=month)
         if lo is not None:
             stmt = stmt.where(InStoreCatalogueImage.created_at >= lo)
         if hi is not None:
@@ -543,10 +581,11 @@ class InStoreTrendEngine:
         months_window: Optional[int] = None,
         country: Optional[str] = None,
         retailer: Optional[str] = None,
+        month: Optional[str] = None,
     ) -> list[dict]:
         payload = self._build_payload(
             clusters, items_by_id, previously_found,
-            months_window=months_window, country=country, retailer=retailer,
+            months_window=months_window, country=country, retailer=retailer, month=month,
         )
 
         try:
@@ -585,13 +624,14 @@ class InStoreTrendEngine:
         months_window: Optional[int] = None,
         country: Optional[str] = None,
         retailer: Optional[str] = None,
+        month: Optional[str] = None,
     ) -> str:
         lines: list[str] = []
 
         # Store-walk context — anchors the season ("Harvest/Fall",
         # "Halloween", "Back to School") and the market. Without this Claude
         # has no way to know whether September photos mean autumn or spring.
-        lo, hi = _month_range(months_window)
+        lo, hi = _month_range(months_window, month=month)
         if lo is not None and hi is not None:
             last_covered = hi - timedelta(days=1)  # hi is exclusive
             first_lbl, last_lbl = lo.strftime("%b %Y"), last_covered.strftime("%b %Y")

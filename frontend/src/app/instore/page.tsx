@@ -85,38 +85,24 @@ interface InStoreTrend {
 
 const CURRENCIES: Record<string, string> = { USD: "$", AUD: "A$", GBP: "£", EUR: "€" };
 
-// Human label for a calendar-month horizon. Matches the semantics in
-// backend _month_range(): 1 = previous month only; N>=2 = trailing N
-// calendar months including the current one.
-// Compact horizon label for a Set tab, e.g. "This month", "Last 3 mo",
-// "All time". Keeps tabs from wrapping. NULL / undefined → "All time".
-function shortWindow(monthsWindow: number | null | undefined): string {
-  if (monthsWindow == null) return "All time";
-  if (monthsWindow === 0) return "This month";
-  if (monthsWindow === 1) return "Last month";
-  return `Last ${monthsWindow} mo`;
+// In-store Trends runs one calendar month at a time (2026-12-01): every
+// Set analyses a single "YYYY-MM". Labels: "Nov 2026" / "November 2026".
+function monthLabel(month: string | null | undefined, long = false): string {
+  if (!month) return "Multi-month (legacy)";
+  const [y, m] = month.split("-").map(Number);
+  return new Date(y, m - 1, 1).toLocaleString("en-GB", { month: long ? "long" : "short", year: "numeric" });
+}
+
+// The current calendar month in UTC, matching the backend's month buckets.
+function currentMonth(): string {
+  const d = new Date();
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
 }
 
 // NULL / undefined → "All countries". Otherwise the raw code
 // ("US", "AU") — short enough to sit on a Set tab without wrapping.
 function shortCountry(country: string | null | undefined): string {
   return country || "All countries";
-}
-
-function describeWindow(monthsWindow: number | null | undefined): string {
-  if (monthsWindow == null) return "all-time shelf photos";
-  const now = new Date();
-  const fmt = (d: Date) =>
-    d.toLocaleString(undefined, { month: "short", year: "numeric" });
-  if (monthsWindow === 0) {
-    return `this month's shelf photos so far (${fmt(now)})`;
-  }
-  if (monthsWindow === 1) {
-    const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    return `last month's shelf photos (${fmt(prev)})`;
-  }
-  const start = new Date(now.getFullYear(), now.getMonth() - (monthsWindow - 1), 1);
-  return `the last ${monthsWindow} months of shelf photos (${fmt(start)} – ${fmt(now)})`;
 }
 
 interface InStoreReport {
@@ -129,6 +115,7 @@ interface InStoreReport {
   // Time horizon + country of the Set actually being shown. null =
   // all time / all countries.
   months_window: number | null;
+  period_month: string | null;   // "YYYY-MM" the Set analysed
   country: string | null;
   retailer: string | null;
   // When the Set in view was run. Prefer over created_at (the week's first run).
@@ -154,10 +141,19 @@ interface InStoreSet {
   generation: number;
   run_at: string;
   months_window: number | null;
+  period_month: string | null;   // "YYYY-MM"; null = legacy multi-month Set (hidden)
   country: string | null;
   retailer: string | null;   // null = all retailers in the country
   trend_count: number;
   item_count: number;
+}
+
+// One month button: analysable items shot that month at this country +
+// retailer, and whether a Set exists for it.
+interface MonthCount {
+  month: string;
+  item_count: number;
+  has_set: boolean;
 }
 
 // What's runnable at the current country + horizon — powers the retailer
@@ -415,21 +411,23 @@ function InStoreTrendsPageInner() {
   const [categoryFilter, setCategoryFilter] = useState<string>("");
   const [valueFilter, setValueFilter] = useState<string>("");
 
-  // Time horizon lives in the URL (?window=3) so refresh keeps it and
-  // deep links work. Calendar semantics (see engine _month_range):
-  //   0    = current month only ("This month")
-  //   1    = previous full calendar month only ("Last month")
-  //   3+   = trailing N calendar months including current
-  //   "all"= no filter (map from null)
-  // Default 3 on first visit so a fresh run reflects current shelves.
-  const rawWindow = searchParams.get("window");
-  const monthsWindow: number | null =
-    rawWindow === "all" ? null
-    : rawWindow != null && /^\d+$/.test(rawWindow) ? parseInt(rawWindow, 10)
-    : 3;
-  const setMonthsWindow = (v: number | null) => {
+  // The month being analysed lives in the URL (?month=2026-11) so refresh
+  // keeps it and deep links work (2026-12-01: replaced the relative "This
+  // month / Last month / Last 3 months / All time" horizons, which counted
+  // from the run date and filed Sets under the wrong month). With no
+  // ?month, the newest month that has photos is selected.
+  const [monthCounts, setMonthCounts] = useState<MonthCount[] | null>(null);
+  const rawMonth = searchParams.get("month");
+  const monthFromUrl = rawMonth && /^\d{4}-\d{2}$/.test(rawMonth) ? rawMonth : null;
+  const selectedMonth: string =
+    monthFromUrl
+    ?? monthCounts?.find((m) => m.item_count > 0)?.month
+    ?? currentMonth();
+  const setSelectedMonth = (m: string) => {
     const p = new URLSearchParams(searchParams.toString());
-    p.set("window", v === null ? "all" : String(v));
+    p.set("month", m);
+    p.delete("window");
+    p.delete("set");
     router.replace(`${pathname}?${p.toString()}`, { scroll: false });
   };
 
@@ -470,13 +468,26 @@ function InStoreTrendsPageInner() {
     let cancelled = false;
     const params = new URLSearchParams();
     if (countryFilter !== null) params.set("country", countryFilter);
-    if (monthsWindow !== null) params.set("months_window", String(monthsWindow));
+    params.set("month", selectedMonth);
     fetch(`${API_BASE}/api/instore-trends/scope-counts?${params.toString()}`, { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => { if (!cancelled) setScope(d); })
       .catch(() => { if (!cancelled) setScope(null); });
     return () => { cancelled = true; };
-  }, [countryFilter, monthsWindow, sets]);
+  }, [countryFilter, selectedMonth, sets]);
+
+  // The 12 month buttons: item counts + ✓ at this country + retailer.
+  useEffect(() => {
+    let cancelled = false;
+    const params = new URLSearchParams({ months: "12" });
+    if (countryFilter !== null) params.set("country", countryFilter);
+    if (retailerFilter !== null) params.set("retailer", retailerFilter);
+    fetch(`${API_BASE}/api/instore-trends/month-counts?${params.toString()}`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (!cancelled) setMonthCounts(d); })
+      .catch(() => { if (!cancelled) setMonthCounts(null); });
+    return () => { cancelled = true; };
+  }, [countryFilter, retailerFilter, sets]);
 
   // Which Set to display, as "<report_id>-<generation>" in the URL so
   // refreshes stick and deep links work. Sets span many weekly reports
@@ -500,7 +511,7 @@ function InStoreTrendsPageInner() {
   // the sort is a cheap guarantee since "last = newest" is relied on below).
   const matchingSets = sets
     .filter((s) =>
-      s.months_window === monthsWindow
+      s.period_month === selectedMonth
       && s.country === countryFilter
       && s.retailer === retailerFilter
     )
@@ -588,12 +599,9 @@ function InStoreTrendsPageInner() {
     setError(null);
     try {
       const endpoint = regenerate ? "regenerate" : "generate";
-      // NOTE: check for null explicitly on months_window — 0 is a
-      // valid value ("This month") but falsy in JS, so a plain
-      // `monthsWindow ? …` would drop the param and back-end would
-      // default to all-time.
+      // Always exactly one calendar month (2026-12-01).
       const params = new URLSearchParams();
-      if (monthsWindow !== null) params.set("months_window", String(monthsWindow));
+      params.set("month", selectedMonth);
       if (countryFilter !== null) params.set("country", countryFilter);
       if (retailerFilter !== null) params.set("retailer", retailerFilter);
       const qs = params.toString() ? `?${params.toString()}` : "";
@@ -674,7 +682,7 @@ function InStoreTrendsPageInner() {
           <h1 className="text-2xl font-bold text-stone-900">In-store Trends</h1>
           <p className="text-sm text-stone-500 mt-0.5">
             {report
-              ? <>Analysed <span className="font-medium text-stone-700">{report.retailer ?? report.country ?? "all-country"} · {describeWindow(report.months_window)}</span> · {report.total_items_analysed.toLocaleString()} items</>
+              ? <>Analysed <span className="font-medium text-stone-700">{report.retailer ?? report.country ?? "all-country"} · {monthLabel(report.period_month, true)} shelf photos</span> · {report.total_items_analysed.toLocaleString()} items</>
               : <>Trends synthesised across the In-store Products catalogue</>}
           </p>
         </div>
@@ -691,7 +699,9 @@ function InStoreTrendsPageInner() {
           {!running && (
             <button
               onClick={() => runAnalysis(false)}
-              className="px-3 py-1.5 rounded-lg bg-stone-900 text-white text-sm font-medium hover:bg-stone-700"
+              disabled={monthCounts?.find((m) => m.month === selectedMonth)?.item_count === 0}
+              title={`Analyse ${monthLabel(selectedMonth, true)} shelf photos`}
+              className="px-3 py-1.5 rounded-lg bg-stone-900 text-white text-sm font-medium hover:bg-stone-700 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {report ? "Run new analysis" : "Run analysis"}
             </button>
@@ -772,50 +782,56 @@ function InStoreTrendsPageInner() {
             {/* Keep a deep-linked retailer selectable even if it has no
                 items at this horizon, so the URL doesn't silently reset. */}
             {retailerFilter && !(scope?.retailers ?? []).some((r) => r.name === retailerFilter) && (
-              <option value={retailerFilter}>{retailerFilter} (no items at this horizon)</option>
+              <option value={retailerFilter}>{retailerFilter} (no items this month)</option>
             )}
           </select>
         </div>
       )}
 
-      {/* Time-window pill selector — sets the horizon the NEXT Run /
-          Try Again will analyse. Doesn't refetch on its own; buyer
-          picks then hits the button. Default is Last 3 months so a
-          fresh run reflects current shelves rather than every photo
-          ever uploaded. Hidden while an analysis is running. */}
+      {/* Month buttons (2026-12-01) — one per calendar month, newest
+          first, 12 back. Picks which month's Sets you see AND the month
+          the next Run / Try again analyses. Months with no shelf photos
+          (at this country + retailer) are greyed out; ✓ = analysed. */}
       {!running && (
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="text-xs text-stone-400 font-medium uppercase tracking-wider">
-            Analyse:
+        <div className="flex items-start gap-2 flex-wrap">
+          <span className="text-xs text-stone-400 font-medium uppercase tracking-wider pt-2">
+            Month:
           </span>
-          {([
-            // Calendar semantics — see _month_range() in the engine.
-            { label: "This month",    value: 0,    title: "Current calendar month only (whatever's been uploaded this month so far)" },
-            { label: "Last month",    value: 1,    title: "The previous complete calendar month (e.g. August when today is in September)" },
-            { label: "Last 3 months", value: 3,    title: "Trailing 3 calendar months including this one" },
-            { label: "Last 6 months", value: 6,    title: "Trailing 6 calendar months including this one" },
-            { label: "All time",      value: null, title: "Every shelf photo ever uploaded" },
-          ] as { label: string; value: number | null; title: string }[]).map((opt) => {
-            const active = monthsWindow === opt.value;
-            return (
-              <button
-                key={String(opt.value)}
-                onClick={() => setMonthsWindow(opt.value)}
-                title={opt.title}
-                className={clsx(
-                  "px-3 py-1 rounded-full text-xs font-semibold border transition-colors",
-                  active
-                    ? "border-stone-900 bg-stone-900 text-white"
-                    : "border-stone-200 bg-white text-stone-600 hover:border-stone-400"
-                )}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-          <span className="text-xs text-stone-400 ml-1">
-            (applies to the next Run / Try again)
-          </span>
+          <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Month">
+            {(monthCounts ?? []).map((m) => {
+              const active = m.month === selectedMonth;
+              const empty = m.item_count === 0;
+              const inProgress = m.month === currentMonth();
+              return (
+                <button
+                  key={m.month}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  disabled={empty && !active}
+                  onClick={() => setSelectedMonth(m.month)}
+                  title={empty
+                    ? `No shelf photos for ${monthLabel(m.month, true)} yet`
+                    : `${m.item_count.toLocaleString()} items from ${monthLabel(m.month, true)}${m.has_set ? " · analysed" : ""}${inProgress ? " · month in progress" : ""}`}
+                  className={clsx(
+                    "flex flex-col items-start px-3 py-1.5 rounded-lg border text-left transition-colors",
+                    active
+                      ? "border-stone-900 bg-stone-900 text-white"
+                      : empty
+                        ? "border-stone-200 bg-stone-50 text-stone-300 cursor-not-allowed"
+                        : "border-stone-200 bg-white text-stone-700 hover:border-stone-400",
+                  )}
+                >
+                  <span className="text-xs font-semibold whitespace-nowrap">
+                    {monthLabel(m.month)}{m.has_set ? " ✓" : ""}
+                  </span>
+                  <span className={clsx("text-[10px] whitespace-nowrap", active ? "text-stone-300" : empty ? "text-stone-300" : "text-stone-500")}>
+                    {empty ? "no photos yet" : `${m.item_count.toLocaleString()} items${inProgress ? " · in progress" : ""}`}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -831,7 +847,7 @@ function InStoreTrendsPageInner() {
         return (
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-xs text-stone-400 font-medium uppercase tracking-wider">
-              Sets ({retailerFilter ?? shortCountry(countryFilter)} · {shortWindow(monthsWindow)}):
+              Sets ({retailerFilter ?? shortCountry(countryFilter)} · {monthLabel(selectedMonth)}):
             </span>
             {matchingSets.map((s, idx) => {
               const k = setKey(s);
@@ -977,9 +993,9 @@ function InStoreTrendsPageInner() {
               </span>
             </span>
             <span className="text-stone-500">
-              <span className="text-stone-400">Time period: </span>
+              <span className="text-stone-400">Month analysed: </span>
               <span className="font-medium text-stone-900">
-                {shortWindow(report.months_window)}
+                {monthLabel(report.period_month, true)}
               </span>
             </span>
             <span className="text-stone-400">
@@ -1029,16 +1045,18 @@ function InStoreTrendsPageInner() {
             <p className="font-medium text-stone-700">
               No analysis for{" "}
               <span className="text-stone-900">{retailerFilter ?? shortCountry(countryFilter)}</span> ·{" "}
-              <span className="text-stone-900">{shortWindow(monthsWindow)}</span>{" "}
+              <span className="text-stone-900">{monthLabel(selectedMonth, true)}</span>{" "}
               yet
             </p>
             <p className="text-sm mt-1">
-              Click <em>Run new analysis</em> above to analyse{" "}
-              {retailerFilter ? `${retailerFilter}'s ` : countryFilter ? `${countryFilter} ` : ""}{describeWindow(monthsWindow)}.
+              {monthCounts?.find((m) => m.month === selectedMonth)?.item_count === 0
+                ? <>No shelf photos have been uploaded for {monthLabel(selectedMonth, true)} yet.</>
+                : <>Click <em>Run analysis</em> above to analyse{" "}
+                    {retailerFilter ? `${retailerFilter}'s ` : countryFilter ? `${countryFilter} ` : ""}{monthLabel(selectedMonth, true)} shelf photos.</>}
             </p>
             <p className="text-xs mt-3 text-stone-400">
-              Runs at other retailers / countries / horizons stay available — switch scope to view them.
-              {" "}Retailers with a ✓ in the dropdown already have a Set at this horizon.
+              Other months, retailers and countries stay available — switch to view them.
+              {" "}Months and retailers with a ✓ already have an analysis.
             </p>
           </div>
         )

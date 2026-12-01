@@ -333,6 +333,23 @@ async def init_db():
             ("UPDATE instore_trends SET country = 'US' WHERE country IS NULL",
              "SELECT 1 WHERE NOT EXISTS ("
              "SELECT 1 FROM instore_trends WHERE country IS NULL)"),
+            # In-store Trends runs per calendar month (2026-12-01): each Set
+            # records the month it analysed. Back-fill the single-month
+            # legacy Sets from their run date (created_at is UTC, as the
+            # engine's _month_range): "This month" (0) = the run's month,
+            # "Last month" (1) = the month before. Multi-month / all-time
+            # Sets stay NULL. Guarded: only runs while unfilled rows exist.
+            ("ALTER TABLE instore_trends ADD COLUMN IF NOT EXISTS "
+             "period_month VARCHAR(7)",
+             _col("instore_trends", "period_month")),
+            ("UPDATE instore_trends SET period_month = to_char("
+             "date_trunc('month', created_at) - make_interval(months => months_window), 'YYYY-MM') "
+             "WHERE period_month IS NULL AND months_window IN (0, 1) AND created_at IS NOT NULL",
+             "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM instore_trends WHERE period_month IS NULL "
+             "AND months_window IN (0, 1) AND created_at IS NOT NULL)"),
+            ("CREATE INDEX IF NOT EXISTS ix_instore_trends_period_month "
+             "ON instore_trends (period_month)",
+             _idx("ix_instore_trends_period_month")),
             ("CREATE INDEX IF NOT EXISTS ix_instore_catalogue_images_country "
              "ON instore_catalogue_images (country)",
              _idx("ix_instore_catalogue_images_country")),
