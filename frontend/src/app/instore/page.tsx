@@ -103,17 +103,42 @@ function shortCountry(country: string | null | undefined): string {
   return country || "All countries";
 }
 
-function describeWindow(monthsWindow: number | null | undefined): string {
+// Horizons are relative to the run date (UTC calendar months, as the
+// backend's _month_range), so a "Last month" Set run in September covers
+// August. Pass the Set's run time to describe what it actually analysed.
+function utcMonthStart(ref?: string | Date | null): Date {
+  const d = ref ? new Date(typeof ref === "string" && !/[zZ]|[+-]\d\d:\d\d$/.test(ref) ? ref + "Z" : ref) : new Date();
+  return new Date(d.getUTCFullYear(), d.getUTCMonth(), 1);
+}
+
+// Same calendar month (UTC) as now → the Set covers the same months as a
+// run today would. All-time Sets always match.
+function isCurrentPeriod(monthsWindow: number | null | undefined, runAt: string): boolean {
+  if (monthsWindow == null) return true;
+  return utcMonthStart(runAt).getTime() === utcMonthStart().getTime();
+}
+
+// "Aug 2026" / "Jul – Sep 2026" — the months a Set analysed.
+function periodLabel(monthsWindow: number | null | undefined, ref?: string | null): string {
+  if (monthsWindow == null) return "All time";
+  const now = utcMonthStart(ref);
+  const fmt = (d: Date) => d.toLocaleString("en-GB", { month: "short", year: "numeric" });
+  if (monthsWindow === 0) return fmt(now);
+  if (monthsWindow === 1) return fmt(new Date(now.getFullYear(), now.getMonth() - 1, 1));
+  return `${fmt(new Date(now.getFullYear(), now.getMonth() - (monthsWindow - 1), 1))} – ${fmt(now)}`;
+}
+
+function describeWindow(monthsWindow: number | null | undefined, ref?: string | null): string {
   if (monthsWindow == null) return "all-time shelf photos";
-  const now = new Date();
+  const now = utcMonthStart(ref);
   const fmt = (d: Date) =>
-    d.toLocaleString(undefined, { month: "short", year: "numeric" });
+    d.toLocaleString("en-GB", { month: "short", year: "numeric" });
   if (monthsWindow === 0) {
-    return `this month's shelf photos so far (${fmt(now)})`;
+    return `${ref ? "that" : "this"} month's shelf photos${ref ? "" : " so far"} (${fmt(now)})`;
   }
   if (monthsWindow === 1) {
     const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    return `last month's shelf photos (${fmt(prev)})`;
+    return `${ref ? "the previous" : "last"} month's shelf photos (${fmt(prev)})`;
   }
   const start = new Date(now.getFullYear(), now.getMonth() - (monthsWindow - 1), 1);
   return `the last ${monthsWindow} months of shelf photos (${fmt(start)} – ${fmt(now)})`;
@@ -498,18 +523,25 @@ function InStoreTrendsPageInner() {
   // country back-filled to 'US' by the migration.
   // Oldest → newest within the scope (the API already orders by run time;
   // the sort is a cheap guarantee since "last = newest" is relied on below).
-  const matchingSets = sets
+  // Every Set at this country + retailer + horizon, any run date…
+  const scopeSets = sets
     .filter((s) =>
       s.months_window === monthsWindow
       && s.country === countryFilter
       && s.retailer === retailerFilter
     )
     .sort((a, b) => a.run_at.localeCompare(b.run_at));
+  // …but only those covering the same months as a run today are "in
+  // scope": a "Last month" Set run on 10 Sept analysed August, so it must
+  // not show under Last month on 1 Dec (2026-12-01). Older ones are listed
+  // as "Earlier periods" and still open via a deep link.
+  const matchingSets = scopeSets.filter((s) => isCurrentPeriod(s.months_window, s.run_at));
+  const earlierSets = scopeSets.filter((s) => !isCurrentPeriod(s.months_window, s.run_at)).reverse();
   // The Set we should fetch. If the URL points to a Set in this scope,
   // honor it (deep link). Otherwise the newest in scope. If none, undefined
   // → empty state ("no analysis for this scope yet").
   const effectiveSet: InStoreSet | undefined = (() => {
-    const hit = activeSetKey ? matchingSets.find((s) => setKey(s) === activeSetKey) : undefined;
+    const hit = activeSetKey ? scopeSets.find((s) => setKey(s) === activeSetKey) : undefined;
     return hit ?? (matchingSets.length ? matchingSets[matchingSets.length - 1] : undefined);
   })();
   // Stable string for effect deps — effectiveSet is a fresh object each render.
@@ -674,7 +706,7 @@ function InStoreTrendsPageInner() {
           <h1 className="text-2xl font-bold text-stone-900">In-store Trends</h1>
           <p className="text-sm text-stone-500 mt-0.5">
             {report
-              ? <>Analysed <span className="font-medium text-stone-700">{report.retailer ?? report.country ?? "all-country"} · {describeWindow(report.months_window)}</span> · {report.total_items_analysed.toLocaleString()} items</>
+              ? <>Analysed <span className="font-medium text-stone-700">{report.retailer ?? report.country ?? "all-country"} · {describeWindow(report.months_window, report.set_run_at ?? report.created_at)}</span> · {report.total_items_analysed.toLocaleString()} items</>
               : <>Trends synthesised across the In-store Products catalogue</>}
           </p>
         </div>
@@ -954,6 +986,22 @@ function InStoreTrendsPageInner() {
           buyers most often want to verify at a glance. The report row's
           `week_start` is a bucket key (the Monday of the run's week)
           and misleading as a date, so we use `created_at` instead. */}
+      {report && effectiveSet && !isCurrentPeriod(effectiveSet.months_window, effectiveSet.run_at) && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-sm text-amber-900 flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span>
+            You&apos;re viewing an earlier Set: it was run on{" "}
+            {new Date(effectiveSet.run_at).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}{" "}
+            and covers <strong>{periodLabel(effectiveSet.months_window, effectiveSet.run_at)}</strong>, not{" "}
+            {periodLabel(monthsWindow)}.
+          </span>
+          <button
+            type="button"
+            onClick={() => { const p = new URLSearchParams(searchParams.toString()); p.delete("set"); router.push(`${pathname}?${p.toString()}`); }}
+            className="font-semibold underline"
+          >Back to {periodLabel(monthsWindow)}</button>
+        </div>
+      )}
+
       {report && (
         <div className="bg-white border border-stone-200 rounded-xl p-5 space-y-2">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
@@ -962,6 +1010,12 @@ function InStoreTrendsPageInner() {
               <span className="font-medium text-stone-900">
                 {/* The Set's own run time; created_at is the WEEK's first run. */}
                 {new Date(report.set_run_at ?? report.created_at).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}
+              </span>
+            </span>
+            <span className="text-stone-500">
+              <span className="text-stone-400">Period analysed: </span>
+              <span className="font-medium text-stone-900">
+                {periodLabel(report.months_window, report.set_run_at ?? report.created_at)}
               </span>
             </span>
             <span className="text-stone-500">
@@ -1029,7 +1083,7 @@ function InStoreTrendsPageInner() {
             <p className="font-medium text-stone-700">
               No analysis for{" "}
               <span className="text-stone-900">{retailerFilter ?? shortCountry(countryFilter)}</span> ·{" "}
-              <span className="text-stone-900">{shortWindow(monthsWindow)}</span>{" "}
+              <span className="text-stone-900">{shortWindow(monthsWindow)}{monthsWindow != null && ` (${periodLabel(monthsWindow)})`}</span>{" "}
               yet
             </p>
             <p className="text-sm mt-1">
@@ -1038,8 +1092,24 @@ function InStoreTrendsPageInner() {
             </p>
             <p className="text-xs mt-3 text-stone-400">
               Runs at other retailers / countries / horizons stay available — switch scope to view them.
-              {" "}Retailers with a ✓ in the dropdown already have a Set at this horizon.
+              {" "}Retailers with a ✓ in the dropdown already have a Set for {periodLabel(monthsWindow)}.
             </p>
+            {earlierSets.length > 0 && (
+              <div className="mt-4 flex flex-wrap justify-center items-center gap-2 text-xs">
+                <span className="text-stone-500">Earlier periods:</span>
+                {earlierSets.map((s) => (
+                  <button
+                    key={setKey(s)}
+                    type="button"
+                    onClick={() => switchSet(s)}
+                    className="px-3 py-1 rounded-lg border border-stone-200 bg-white text-stone-700 hover:border-stone-400"
+                  >
+                    {periodLabel(s.months_window, s.run_at)} · run{" "}
+                    {new Date(s.run_at).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )
       ) : trends.length === 0 ? (

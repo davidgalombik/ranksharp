@@ -255,6 +255,13 @@ async def scope_counts(
     q = (q.where(InStoreTrend.country == country)
          if country
          else q.where(InStoreTrend.country.is_(None)))
+    # A dated horizon ("Last month", "Last 3 months"...) is relative to the
+    # run date, so only Sets run this calendar month (UTC, as _month_range)
+    # cover the same months as a run today. A "Last month" Set from
+    # September analysed August, not November. (2026-12-01)
+    if months_window is not None:
+        _now = datetime.utcnow()
+        q = q.where(InStoreTrend.created_at >= datetime(_now.year, _now.month, 1))
     have: set[Optional[str]] = {r for (r,) in (await db.execute(q)).all()}
 
     retailers = [
