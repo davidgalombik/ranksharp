@@ -248,21 +248,21 @@ async def scope_counts(
     # Which scopes already have a Set — across EVERY week, matching /sets.
     # (Used to look only at the newest report, which would tick West Elm
     # alone while 18 older retailer Sets were live. 2026-09-28)
-    q = select(InStoreTrend.retailer).distinct()
-    q = (q.where(InStoreTrend.months_window == months_window)
-         if months_window is not None
-         else q.where(InStoreTrend.months_window.is_(None)))
+    # Matched by the months a Set actually analysed, not the pill it was run
+    # under (2026-12-01): horizons count from the run date, so a "This
+    # month" Set run in November is today's "Last month", and a "Last
+    # month" Set run in September (August) is not. Same rule as the page.
+    q = select(InStoreTrend.retailer, InStoreTrend.months_window, InStoreTrend.created_at).distinct()
     q = (q.where(InStoreTrend.country == country)
          if country
          else q.where(InStoreTrend.country.is_(None)))
-    # A dated horizon ("Last month", "Last 3 months"...) is relative to the
-    # run date, so only Sets run this calendar month (UTC, as _month_range)
-    # cover the same months as a run today. A "Last month" Set from
-    # September analysed August, not November. (2026-12-01)
-    if months_window is not None:
-        _now = datetime.utcnow()
-        q = q.where(InStoreTrend.created_at >= datetime(_now.year, _now.month, 1))
-    have: set[Optional[str]] = {r for (r,) in (await db.execute(q)).all()}
+    want = _month_range(months_window)
+    have: set[Optional[str]] = set()
+    for ret, w, created in (await db.execute(q)).all():
+        if (w is None) != (months_window is None):
+            continue
+        if w is None or (created is not None and _month_range(w, now=created.replace(tzinfo=None)) == want):
+            have.add(ret)
 
     retailers = [
         ScopeRetailerOut(name=str(name), item_count=int(n), has_set=(str(name) in have))

@@ -111,11 +111,23 @@ function utcMonthStart(ref?: string | Date | null): Date {
   return new Date(d.getUTCFullYear(), d.getUTCMonth(), 1);
 }
 
-// Same calendar month (UTC) as now → the Set covers the same months as a
-// run today would. All-time Sets always match.
-function isCurrentPeriod(monthsWindow: number | null | undefined, runAt: string): boolean {
-  if (monthsWindow == null) return true;
-  return utcMonthStart(runAt).getTime() === utcMonthStart().getTime();
+// The calendar months a horizon covers, as "YYYY-MM..YYYY-MM", counted
+// from `ref` (a Set's run time) or from today.
+function periodKey(monthsWindow: number | null | undefined, ref?: string | null): string {
+  if (monthsWindow == null) return "all";
+  const m = utcMonthStart(ref);
+  const k = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+  if (monthsWindow === 0) return `${k(m)}..${k(m)}`;
+  if (monthsWindow === 1) { const p = new Date(m.getFullYear(), m.getMonth() - 1, 1); return `${k(p)}..${k(p)}`; }
+  return `${k(new Date(m.getFullYear(), m.getMonth() - (monthsWindow - 1), 1))}..${k(m)}`;
+}
+
+// A Set belongs under a horizon pill when it covers the same months the
+// pill means today, whichever pill it was run under: a "This month" Set
+// run in November is today's "Last month" (Nov). All-time only matches
+// all-time.
+function coversPill(s: { months_window: number | null; run_at: string }, pill: number | null): boolean {
+  return periodKey(s.months_window, s.run_at) === periodKey(pill);
 }
 
 // "Aug 2026" / "Jul – Sep 2026" — the months a Set analysed.
@@ -523,20 +535,19 @@ function InStoreTrendsPageInner() {
   // country back-filled to 'US' by the migration.
   // Oldest → newest within the scope (the API already orders by run time;
   // the sort is a cheap guarantee since "last = newest" is relied on below).
-  // Every Set at this country + retailer + horizon, any run date…
-  const scopeSets = sets
-    .filter((s) =>
-      s.months_window === monthsWindow
-      && s.country === countryFilter
-      && s.retailer === retailerFilter
-    )
+  // Sets at this country + retailer are matched to the pill by the months
+  // they actually analysed, not the pill they were run under (2026-12-01):
+  // a "Last month" Set run on 10 Sept analysed August, so it is not Last
+  // month on 1 Dec, while a "This month" Set run in November is.
+  const placeSets = sets
+    .filter((s) => s.country === countryFilter && s.retailer === retailerFilter)
     .sort((a, b) => a.run_at.localeCompare(b.run_at));
-  // …but only those covering the same months as a run today are "in
-  // scope": a "Last month" Set run on 10 Sept analysed August, so it must
-  // not show under Last month on 1 Dec (2026-12-01). Older ones are listed
-  // as "Earlier periods" and still open via a deep link.
-  const matchingSets = scopeSets.filter((s) => isCurrentPeriod(s.months_window, s.run_at));
-  const earlierSets = scopeSets.filter((s) => !isCurrentPeriod(s.months_window, s.run_at)).reverse();
+  const matchingSets = placeSets.filter((s) => coversPill(s, monthsWindow));
+  // Same pill, other periods: listed as "Earlier periods", still openable.
+  const earlierSets = placeSets
+    .filter((s) => s.months_window === monthsWindow && !coversPill(s, monthsWindow))
+    .reverse();
+  const scopeSets = [...matchingSets, ...earlierSets];
   // The Set we should fetch. If the URL points to a Set in this scope,
   // honor it (deep link). Otherwise the newest in scope. If none, undefined
   // → empty state ("no analysis for this scope yet").
@@ -986,7 +997,7 @@ function InStoreTrendsPageInner() {
           buyers most often want to verify at a glance. The report row's
           `week_start` is a bucket key (the Monday of the run's week)
           and misleading as a date, so we use `created_at` instead. */}
-      {report && effectiveSet && !isCurrentPeriod(effectiveSet.months_window, effectiveSet.run_at) && (
+      {report && effectiveSet && !coversPill(effectiveSet, monthsWindow) && (
         <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-sm text-amber-900 flex flex-wrap items-center gap-x-3 gap-y-1">
           <span>
             You&apos;re viewing an earlier Set: it was run on{" "}
@@ -1017,6 +1028,12 @@ function InStoreTrendsPageInner() {
               <span className="font-medium text-stone-900">
                 {periodLabel(report.months_window, report.set_run_at ?? report.created_at)}
               </span>
+              {report.months_window === 0 && monthsWindow !== 0 && (
+                <span className="text-stone-400">
+                  {" "}(run part-way through the month: photos up to{" "}
+                  {new Date(report.set_run_at ?? report.created_at).toLocaleDateString("en-GB", { day: "numeric", month: "short" })})
+                </span>
+              )}
             </span>
             <span className="text-stone-500">
               <span className="text-stone-400">Country: </span>
