@@ -13,13 +13,14 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from pydantic import BaseModel
-from sqlalchemy import select, delete as sa_delete
+from sqlalchemy import select, func, delete as sa_delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from analysis.whitespace import CATEGORIES, GAP_KINDS, RESULTS, file_to_pages
 from api.routes.instore_trends import list_sets
 from database.db import get_db
-from database.models import WsMonth, WsRangeItem, WsRangeUpload, WsRec, WsReport, WsRun
+from database.models import (InStoreCatalogueImage, InStoreCatalogueItem, InStoreTrend, InStoreTrendExample,
+                             WsMonth, WsRangeItem, WsRangeUpload, WsRec, WsReport, WsRun)
 
 router = APIRouter()
 
@@ -122,6 +123,47 @@ async def _ws_progress(db: AsyncSession, report_id: int) -> dict:
     return {"ws_rounds": len(runs), "ws_picks": len(picks), "ws_running": any(x in ("queued", "running") for x in runs)}
 
 
+def _aldi_ids(row: dict, items: list) -> list[int]:
+    """The ALDI range products a theme row names. Checks from 2026-12-07 store
+    their ids; older ones are matched by product name in the free text."""
+    valid = {i.id for i in items}
+    ids = [i for i in (row.get("aldi_item_ids") or []) if i in valid]
+    if ids or "aldi_item_ids" in row:
+        return ids
+    text = (row.get("aldi_match") or "").lower()
+    if not text or text in ("none", "not checked"):
+        return []
+    return [i.id for i in items if i.name and len(i.name) >= 4 and i.name.lower() in text][:8]
+
+
+async def _theme_retailers(db: AsyncSession, trend_ids: list) -> dict[int, list[dict]]:
+    """Where each in-store theme was seen: retailers of its example photos,
+    most first. A single-retailer analysis gives that retailer."""
+    ids = [t for t in trend_ids if isinstance(t, int)]
+    if not ids:
+        return {}
+    rows = (await db.execute(
+        select(InStoreTrendExample.trend_id, InStoreCatalogueImage.retailer, func.count())
+        .join(InStoreCatalogueItem, InStoreCatalogueItem.id == InStoreTrendExample.item_id)
+        .join(InStoreCatalogueImage, InStoreCatalogueImage.id == InStoreCatalogueItem.image_id)
+        .where(InStoreTrendExample.trend_id.in_(ids), InStoreCatalogueImage.retailer.isnot(None))
+        .group_by(InStoreTrendExample.trend_id, InStoreCatalogueImage.retailer))).all()
+    out: dict[int, list[dict]] = {}
+    for tid, name, n in rows:
+        if name and name.strip():
+            out.setdefault(tid, []).append({"name": name.strip(), "count": int(n)})
+    for v in out.values():
+        v.sort(key=lambda x: (-x["count"], x["name"]))
+    # Fall back to the trend's own Set scope when it has no example photos.
+    missing = [t for t in ids if t not in out]
+    if missing:
+        for tid, ret in (await db.execute(select(InStoreTrend.id, InStoreTrend.retailer)
+                                          .where(InStoreTrend.id.in_(missing)))).all():
+            if ret:
+                out[tid] = [{"name": ret, "count": 0}]
+    return out
+
+
 async def _detail(db: AsyncSession, r: WsReport) -> dict:
     uploads = (await db.execute(select(WsRangeUpload.id, WsRangeUpload.filename, WsRangeUpload.display_name,
                                        WsRangeUpload.page, WsRangeUpload.status, WsRangeUpload.error,
@@ -130,13 +172,15 @@ async def _detail(db: AsyncSession, r: WsReport) -> dict:
     items = (await db.execute(select(WsRangeItem).where(WsRangeItem.report_id == r.id)
                               .order_by(WsRangeItem.position, WsRangeItem.id))).scalars().all()
     out = await _summary(db, r)
+    retailers = await _theme_retailers(db, [row.get("trend_id") for row in (r.coverage or [])])
     out.update({
         "uploads": [{"id": u.id, "filename": u.filename, "display_name": u.display_name or u.filename,
                      "page": u.page, "status": u.status, "error": u.error,
                      "image_url": f"/api/instore-whitespace/uploads/{u.id}/image"} for u in uploads],
         "items": [{"id": i.id, "upload_id": i.upload_id, "bbox": i.bbox, "name": i.name, "type": i.type,
                    "material": i.material, "colour": i.colour, "pattern": i.pattern, "theme": i.theme} for i in items],
-        "coverage": r.coverage or [],
+        "coverage": [{**row, "aldi_item_ids": _aldi_ids(row, items), "retailers": retailers.get(row.get("trend_id"), [])}
+                     for row in (r.coverage or [])],
         "coverage_analysis": r.coverage_analysis,
         "updated_at": r.updated_at.isoformat() if r.updated_at else None,
         "analysis": await _resolve_analysis(db, r.month),

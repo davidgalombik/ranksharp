@@ -174,15 +174,17 @@ For "thin" and "gap" also give:
 - search_ideas: 2–4 short product searches that apply the theme to {category} product types, ideally as variations of ALDI's own products (e.g. "beaded Halloween trinket trays", "leopard print storage boxes").
 
 Return ONLY JSON:
-{{"themes": [{{"trend_id": <id from the list>, "theme": "<theme name>", "result": "covered|thin|gap|no_fit", "aldi_match": "<the ALDI products that carry it, or 'None'>", "gap_kind": "missing_theme|trend_on_existing|thin_season|", "search_ideas": ["..."], "reason": "<under 20 words>"}}]}}
+{{"themes": [{{"trend_id": <id from the list>, "theme": "<theme name>", "result": "covered|thin|gap|no_fit", "aldi_match": "<the ALDI products that carry it, or 'None'>", "aldi_products": [<the [numbers] of those ALDI products, [] if none>], "gap_kind": "missing_theme|trend_on_existing|thin_season|", "search_ideas": ["..."], "reason": "<under 20 words>"}}]}}
 Include every theme exactly once."""
 
 
 def _range_block(items: list[dict]) -> str:
     if not items:
         return "(no products)"
-    return "\n".join(f"- {i['name']} | type: {i['type']} | material: {i['material']} | colour: {i['colour']} | "
-                     f"pattern: {i['pattern']} | theme: {i['theme']}" for i in items)
+    # Numbered so the check can say which products carry a theme; the page
+    # shows their pictures (2026-12-07).
+    return "\n".join(f"[{n}] {i['name']} | type: {i['type']} | material: {i['material']} | colour: {i['colour']} | "
+                      f"pattern: {i['pattern']} | theme: {i['theme']}" for n, i in enumerate(items, 1))
 
 
 def _themes_block(trends: list[dict]) -> str:
@@ -248,9 +250,18 @@ async def coverage_check(category: str, month_label: str, items: list[dict], tre
         kind = str(r.get("gap_kind") or "").lower().strip()
         kind = kind if kind in GAP_KINDS and result in ("thin", "gap") else ("thin_season" if result == "thin" else "")
         ideas = [_clean(s, 80) for s in (r.get("search_ideas") or []) if _clean(s)][:4] if result in ("thin", "gap") else []
+        nums = []
+        for v in r.get("aldi_products") or []:
+            try:
+                n = int(str(v).strip("[] "))
+            except (TypeError, ValueError):
+                continue
+            if 1 <= n <= len(items) and items[n - 1].get("id") is not None and items[n - 1]["id"] not in nums:
+                nums.append(items[n - 1]["id"])
         rows.append({"trend_id": tid, "theme": t["name"], "theme_type": t.get("category"),
                      "item_count": t.get("item_count", 0), "result": result,
                      "aldi_match": _clean(r.get("aldi_match"), 200) or "None", "gap_kind": kind,
+                     "aldi_item_ids": nums[:8],
                      "search_ideas": ideas, "reason": _clean(r.get("reason"), 200),
                      "on": result in ("thin", "gap")})
     # A theme the model skipped still shows, for the team to judge.
