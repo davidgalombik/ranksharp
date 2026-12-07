@@ -98,7 +98,7 @@ def coverage_ws(self, report_id: int, analysis_report_id: int, analysis_generati
                                .order_by(WsRangeItem.position)).scalars().all()
             rows = asyncio.run(ws.coverage_check(
                 report.category, month_label(report.month),
-                [{"name": i.name, "type": i.type, "material": i.material, "colour": i.colour,
+                [{"id": i.id, "name": i.name, "type": i.type, "material": i.material, "colour": i.colour,
                   "pattern": i.pattern, "theme": i.theme} for i in items],
                 [{"id": t.id, "name": t.name, "category": t.category, "description": t.description,
                   "momentum": t.momentum, "item_count": t.item_count,

@@ -37,6 +37,8 @@ interface CoverageRow {
   trend_id: number; theme: string; theme_type: string | null; item_count: number;
   result: "covered" | "thin" | "gap" | "no_fit"; aldi_match: string; gap_kind: string;
   search_ideas: string[]; reason: string; on: boolean;
+  aldi_item_ids?: number[];                       // ALDI range products that carry the theme
+  retailers?: { name: string; count: number }[];   // where the theme was seen in store
 }
 interface ReportDetail extends ReportSummary {
   uploads: Upload[]; items: Omit<Item, "_key">[]; coverage: CoverageRow[];
@@ -333,13 +335,13 @@ function ReportView({ reportId, step, onNavigate }: {
 
 // ── Step 1: ALDI range ────────────────────────────────────────────────────────
 
-function Thumb({ upload, bbox }: { upload?: Upload; bbox?: number[] | null }) {
-  if (!upload) return <span className="block w-11 h-11 rounded-md bg-stone-100" />;
+function Thumb({ upload, bbox, size = "w-11 h-11", title }: { upload?: Upload; bbox?: number[] | null; size?: string; title?: string }) {
+  if (!upload) return <span className={clsx("block rounded-md bg-stone-100", size)} title={title} />;
   const src = `${API_BASE}${upload.image_url}`;
-  if (!bbox) return <span className="block w-11 h-11 rounded-md bg-stone-100 bg-cover bg-center" style={{ backgroundImage: `url(${src})` }} />;
+  if (!bbox) return <span className={clsx("block rounded-md bg-stone-100 bg-cover bg-center", size)} title={title} style={{ backgroundImage: `url(${src})` }} />;
   const [x, y, w, h] = bbox;
   return (
-    <span className="block w-11 h-11 rounded-md bg-stone-100 bg-no-repeat" title="Cropped from the upload"
+    <span className={clsx("block rounded-md bg-stone-100 bg-no-repeat", size)} title={title ?? "Cropped from the upload"}
           style={{
             backgroundImage: `url(${src})`,
             backgroundSize: `${100 / w}% ${100 / h}%`,
@@ -527,6 +529,8 @@ function RangeStep({ d, setD, reload, onNext }: { d: ReportDetail; setD: (d: Rep
 // ── Step 2: coverage check ────────────────────────────────────────────────────
 
 function GapsStep({ d, setD, onBackToRange }: { d: ReportDetail; setD: (d: ReportDetail) => void; onBackToRange: () => void }) {
+  const uploadsById = new Map(d.uploads.map((u) => [u.id, u]));
+  const itemsById = new Map(d.items.filter((i) => i.id != null).map((i) => [i.id as number, i]));
   const [rows, setRows] = useState<CoverageRow[]>(d.coverage);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -643,9 +647,35 @@ function GapsStep({ d, setD, onBackToRange }: { d: ReportDetail; setD: (d: Repor
                 <td className={clsx("px-3 py-3", !r.on && "opacity-70")}>
                   <div className="font-semibold text-stone-900">{r.theme}</div>
                   <div className="text-xs text-stone-500">{r.theme_type ?? "theme"} · {r.item_count} items in store</div>
+                  {r.retailers && r.retailers.length > 0 && (
+                    <div className="text-xs text-stone-700 mt-0.5">
+                      <span className="text-stone-500">Seen at </span>
+                      <span className="font-semibold">
+                        {r.retailers.length === 1
+                          ? r.retailers[0].name
+                          : r.retailers.slice(0, 3).map((x) => `${x.name} (${x.count})`).join(", ")
+                            + (r.retailers.length > 3 ? ` +${r.retailers.length - 3} more` : "")}
+                      </span>
+                    </div>
+                  )}
                   {r.reason && <div className="text-xs text-stone-500 mt-1 italic">{r.reason}</div>}
                 </td>
-                <td className={clsx("px-3 py-3 text-stone-700", !r.on && "opacity-70")}>{r.aldi_match}</td>
+                <td className={clsx("px-3 py-3 text-stone-700", !r.on && "opacity-70")}>
+                  {(() => {
+                    const matched = (r.aldi_item_ids ?? []).map((id) => itemsById.get(id)).filter((x): x is NonNullable<typeof x> => !!x);
+                    if (!matched.length) return r.aldi_match;
+                    return (
+                      <div className="flex flex-wrap gap-2">
+                        {matched.map((it) => (
+                          <figure key={it.id} className="w-20">
+                            <Thumb upload={it.upload_id ? uploadsById.get(it.upload_id) : undefined} bbox={it.bbox} size="w-20 h-20" title={it.name} />
+                            <figcaption className="text-[11px] leading-tight text-stone-700 mt-1 line-clamp-2">{it.name}</figcaption>
+                          </figure>
+                        ))}
+                      </div>
+                    );
+                  })()}
+                </td>
                 <td className="px-3 py-3">
                   <select value={r.result} aria-label={`Result for ${r.theme}`}
                           onChange={(e) => {
