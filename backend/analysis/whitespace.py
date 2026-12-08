@@ -205,9 +205,26 @@ def _themes_block(trends: list[dict]) -> str:
     return "\n".join(lines)
 
 
+COVERAGE_BATCH = 40   # themes per coverage call; a combined month can have 100+
+
+
 async def coverage_check(category: str, month_label: str, items: list[dict], trends: list[dict],
                          *, ref_id: Optional[int] = None) -> list[dict]:
-    """One row per in-store theme: result, ALDI match, gap kind, search ideas, on/off."""
+    """One row per in-store theme: result, ALDI match, gap kind, search ideas,
+    on/off. Large theme lists are checked in parallel batches so the answer
+    always fits (2026-12-08, combined retailer analyses)."""
+    if len(trends) <= COVERAGE_BATCH:
+        return await _coverage_batch(category, month_label, items, trends, ref_id=ref_id)
+    chunks = [trends[i:i + COVERAGE_BATCH] for i in range(0, len(trends), COVERAGE_BATCH)]
+    parts = await asyncio.gather(*[_coverage_batch(category, month_label, items, c, ref_id=ref_id) for c in chunks])
+    rows = [r for part in parts for r in part]
+    order = {"thin": 0, "gap": 1, "covered": 2, "no_fit": 3}
+    rows.sort(key=lambda x: (order.get(x["result"], 9), -int(x.get("item_count") or 0)))
+    return rows
+
+
+async def _coverage_batch(category: str, month_label: str, items: list[dict], trends: list[dict],
+                          *, ref_id: Optional[int] = None) -> list[dict]:
     cfg = CATEGORIES[category]
     prompt = COVERAGE_PROMPT.format(
         category=cfg["label"], category_upper=cfg["label"].upper(), month_label=month_label,
@@ -274,3 +291,92 @@ async def coverage_check(category: str, month_label: str, items: list[dict], tre
     order = {"thin": 0, "gap": 1, "covered": 2, "no_fit": 3}
     rows.sort(key=lambda x: (order.get(x["result"], 9), -int(x.get("item_count") or 0)))
     return rows
+
+
+# ── Combined retailer analyses (2026-12-08) ──────────────────────────────────
+# In-store Trends is run one retailer at a time. For White Space the month's
+# retailer analyses are read together: themes that describe the same look at
+# different stores are merged into one market theme, and its strength is how
+# many retailers showed it.
+
+MERGE_PROMPT = """You are a senior trend analyst for ALDI US. Below are the in-store themes found at {n_retailers} US retailers in {month_label}, one store walk analysed per retailer. Different stores name the same look differently.
+
+Group them into MARKET THEMES: put themes in the same group only when they describe the same look (same material, pattern, colour story, style or season idea), even if worded differently. Do not merge looks that merely share a word. A theme seen at only one retailer is its own group.
+
+THEMES (one per line: [id] retailer: theme (type, momentum, items) - description)
+{themes_block}
+
+For each market theme give:
+- name: a short buyer-friendly name (under 8 words)
+- category: material | pattern | colour | style | season | product_form | theme
+- description: one sentence describing the look across the stores
+- members: the [ids] of every theme in it
+
+Every id must appear in exactly one market theme.
+Return ONLY JSON: {{"themes": [{{"name": "...", "category": "...", "description": "...", "members": [12, 40]}}]}}"""
+
+
+def _merge_block(trends: list[dict]) -> str:
+    lines = []
+    for t in trends:
+        attrs = []
+        for key in ("dominant_colours", "dominant_materials", "dominant_patterns", "dominant_styles"):
+            vals = t.get(key) or []
+            if vals:
+                attrs.append(", ".join(map(str, vals[:4])))
+        desc = _clean(t.get("description"), 160)
+        lines.append(f"[{t['id']}] {t.get('retailer') or '?'}: {t['name']} ({t.get('category') or 'theme'}"
+                     + (f", {t['momentum']}" if t.get("momentum") else "") + f", {t.get('item_count', 0)} items)"
+                     + (f" - {desc}" if desc else "") + (f" | {'; '.join(attrs)}" if attrs else ""))
+    return "\n".join(lines)
+
+
+async def merge_retailer_themes(trends: list[dict], month_label: str, *, ref_id: Optional[int] = None) -> list[dict]:
+    """Retailer themes → market themes: [{name, category, description, members: [trend ids]}].
+    Every input theme lands in exactly one market theme; any the model
+    leaves out become their own."""
+    by_id = {t["id"]: t for t in trends}
+    prompt = MERGE_PROMPT.format(n_retailers=len({t.get("retailer") for t in trends}), month_label=month_label,
+                                 themes_block=_merge_block(trends))
+    body = {"model": settings.aldi_recommend_model, "max_tokens": MAX_TOKENS,
+            "messages": [{"role": "user", "content": prompt}]}
+    raw = None
+    for attempt in (1, 2):
+        data = await messages_create(body, feature="ws_merge_themes", ref_type="ws_report", ref_id=ref_id)
+        try:
+            raw = parse_json(response_text(data))
+        except ValueError as exc:
+            log.warning("ws_merge_unparseable", attempt=attempt, stop_reason=data.get("stop_reason"), error=str(exc))
+            raw = None
+            continue
+        if isinstance(raw, dict):
+            raw = raw.get("themes")
+        if isinstance(raw, list) and raw:
+            break
+    if not isinstance(raw, list) or not raw:
+        raise RuntimeError("Could not combine the retailer analyses after two attempts.")
+    groups, used = [], set()
+    for g in raw:
+        if not isinstance(g, dict):
+            continue
+        members = []
+        for v in g.get("members") or []:
+            try:
+                i = int(str(v).strip("[] "))
+            except (TypeError, ValueError):
+                continue
+            if i in by_id and i not in used:
+                used.add(i)
+                members.append(i)
+        if not members:
+            continue
+        first = by_id[members[0]]
+        groups.append({"name": _clean(g.get("name"), 120) or first["name"],
+                       "category": _clean(g.get("category"), 40) or first.get("category") or "theme",
+                       "description": _clean(g.get("description"), 400) or first.get("description") or "",
+                       "members": members})
+    for t in trends:
+        if t["id"] not in used:
+            groups.append({"name": t["name"], "category": t.get("category") or "theme",
+                           "description": t.get("description") or "", "members": [t["id"]]})
+    return groups

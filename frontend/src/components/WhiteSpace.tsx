@@ -17,6 +17,8 @@ const WS = `${API_BASE}/api/instore-whitespace`;
 interface Analysis {
   report_id: number; generation: number; run_at: string | null; country: string | null; retailer: string | null;
   months_window: number | null; trend_count: number; item_count: number; is_default: boolean; label: string;
+  kind?: "combined";                     // the month's retailer analyses read together (report_id 0)
+  set_keys?: string; period_month?: string | null;
 }
 interface Counts { covered: number; thin: number; gap: number; no_fit: number; on: number }
 interface ReportSummary {
@@ -39,8 +41,10 @@ interface CoverageRow {
   search_ideas: string[]; reason: string; on: boolean;
   aldi_item_ids?: number[];                       // ALDI range products that carry the theme
   retailers?: { name: string; count: number }[];   // where the theme was seen in store
+  retailer_count?: number;                        // combined analyses: retailers that showed it
 }
 interface ReportDetail extends ReportSummary {
+  retailer_total?: number | null;
   uploads: Upload[]; items: Omit<Item, "_key">[]; coverage: CoverageRow[];
   coverage_analysis: (Analysis & { checked_at: string }) | null; analysis: Analysis | null; updated_at: string | null;
 }
@@ -139,7 +143,7 @@ function MonthView({ month, onNavigate }: { month: string; onNavigate: (p: { mon
     if (!analyses) setAnalyses(await api<Analysis[]>(`${WS}/analyses`).catch(() => [] as Analysis[]));
   }
   async function pickAnalysis(v: string) {
-    const [rid, gen] = v === "default" ? [null, null] : v.split(":").map(Number);
+    const [rid, gen] = v === "default" ? [null, null] : v === "combined" ? [0, 0] : v.split(":").map(Number);
     await api(`${WS}/months/${month}/analysis`, {
       method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ report_id: rid, generation: gen }),
     });
@@ -189,7 +193,8 @@ function MonthView({ month, onNavigate }: { month: string; onNavigate: (p: { mon
                       onBlur={() => setChanging(false)}
                       className="w-full text-xs border border-stone-300 rounded-lg px-2 py-1.5 bg-white">
                 <option value="" disabled>{analyses ? "Choose an analysis…" : "Loading…"}</option>
-                <option value="default">Default: US · All retailers · this month · latest Set</option>
+                <option value="default">Default: each retailer&apos;s analysis for the month, combined</option>
+                <option value="combined">All retailer analyses for the month, combined</option>
                 {(analyses ?? []).map((a) => <option key={`${a.report_id}:${a.generation}`} value={`${a.report_id}:${a.generation}`}>{a.label}</option>)}
               </select>
             ) : (
@@ -329,6 +334,42 @@ function ReportView({ reportId, step, onNavigate }: {
       {current === 3 && (d.gaps_approved_at
         ? <BoardStep reportId={d.id} />
         : <div className="bg-white border border-stone-200 rounded-2xl p-6 text-sm text-stone-600">Approve the gaps in step 2 first.</div>)}
+    </div>
+  );
+}
+
+// One colour per retailer, the same everywhere it appears, so a retailer is
+// easy to spot down the table.
+const RETAILER_COLOURS = [
+  "bg-sky-100 text-sky-900", "bg-amber-100 text-amber-900", "bg-emerald-100 text-emerald-900",
+  "bg-rose-100 text-rose-900", "bg-violet-100 text-violet-900", "bg-teal-100 text-teal-900",
+  "bg-orange-100 text-orange-900", "bg-lime-100 text-lime-900", "bg-fuchsia-100 text-fuchsia-900",
+  "bg-indigo-100 text-indigo-900",
+];
+function retailerColour(name: string): string {
+  let h = 0;
+  for (const ch of name.toLowerCase()) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return RETAILER_COLOURS[h % RETAILER_COLOURS.length];
+}
+
+// "Seen at" line for a theme: the retailers as coloured pills, and for the
+// month's combined retailer analyses how many of them showed it.
+function SeenAt({ retailers, count, total }: { retailers?: { name: string; count: number }[]; count?: number; total?: number | null }) {
+  if (!retailers || !retailers.length) return null;
+  const many = retailers.length > 1;
+  const shown = retailers.slice(0, 6);
+  return (
+    <div className="flex flex-wrap items-center gap-1 mt-1">
+      <span className={clsx("text-xs", count != null && count >= 2 ? "text-stone-800 font-semibold" : "text-stone-500")}>
+        {count != null && total ? `Seen at ${count} of ${total} retailers` : "Seen at"}
+      </span>
+      {shown.map((x) => (
+        <span key={x.name} className={clsx("px-2 py-0.5 rounded-full text-[11px] font-semibold", retailerColour(x.name))}
+              title={x.count ? `${x.count} example photo${x.count === 1 ? "" : "s"} from ${x.name}` : x.name}>
+          {x.name}{many && x.count ? ` · ${x.count}` : ""}
+        </span>
+      ))}
+      {retailers.length > shown.length && <span className="text-[11px] text-stone-500">+{retailers.length - shown.length} more</span>}
     </div>
   );
 }
@@ -596,7 +637,8 @@ function GapsStep({ d, setD, onBackToRange }: { d: ReportDetail; setD: (d: Repor
   const on = rows.filter((r) => r.on);
   const changedSince = !!(d.coverage_analysis?.checked_at && d.range_checked_at && d.range_checked_at > d.coverage_analysis.checked_at);
   const analysisChanged = d.analysis && d.coverage_analysis &&
-    (d.analysis.report_id !== d.coverage_analysis.report_id || d.analysis.generation !== d.coverage_analysis.generation);
+    (d.analysis.report_id !== d.coverage_analysis.report_id || d.analysis.generation !== d.coverage_analysis.generation
+      || (d.analysis.set_keys ?? "") !== (d.coverage_analysis.set_keys ?? ""));
 
   return (
     <div className="space-y-4">
@@ -647,17 +689,7 @@ function GapsStep({ d, setD, onBackToRange }: { d: ReportDetail; setD: (d: Repor
                 <td className={clsx("px-3 py-3", !r.on && "opacity-70")}>
                   <div className="font-semibold text-stone-900">{r.theme}</div>
                   <div className="text-xs text-stone-500">{r.theme_type ?? "theme"} · {r.item_count} items in store</div>
-                  {r.retailers && r.retailers.length > 0 && (
-                    <div className="text-xs text-stone-700 mt-0.5">
-                      <span className="text-stone-500">Seen at </span>
-                      <span className="font-semibold">
-                        {r.retailers.length === 1
-                          ? r.retailers[0].name
-                          : r.retailers.slice(0, 3).map((x) => `${x.name} (${x.count})`).join(", ")
-                            + (r.retailers.length > 3 ? ` +${r.retailers.length - 3} more` : "")}
-                      </span>
-                    </div>
-                  )}
+                  <SeenAt retailers={r.retailers} count={r.retailer_count} total={d.retailer_total} />
                   {r.reason && <div className="text-xs text-stone-500 mt-1 italic">{r.reason}</div>}
                 </td>
                 <td className={clsx("px-3 py-3 text-stone-700", !r.on && "opacity-70")}>
@@ -802,7 +834,7 @@ interface WsRunOut {
 interface Board {
   report_id: number; label: string; month: string; team: string;
   teams: { key: string; label: string; families: string[] }[];
-  themes: (CoverageRow & { examples: string[] })[]; runs: WsRunOut[];
+  themes: (CoverageRow & { examples: string[] })[]; runs: WsRunOut[]; retailer_total?: number | null;
 }
 const STATE_LABEL: Record<string, string> = {
   queued: "Waiting", planning: "Writing searches", searching: "Searching retailers", checking: "Checking product pages",
@@ -977,6 +1009,7 @@ function BoardStep({ reportId }: { reportId: number }) {
                   <span className={clsx("px-2.5 py-0.5 rounded-full text-xs font-bold", RESULT_STYLE[t.result])}>{t.result === "thin" ? "Thin season" : RESULT_LABEL[t.result]}</span>
                 </div>
                 {t.reason && <p className="text-sm text-stone-600 italic">{t.reason}</p>}
+                <SeenAt retailers={t.retailers} count={t.retailer_count} total={b.retailer_total} />
                 <p className="text-xs text-stone-500">In ALDI&apos;s range: {t.aldi_match}</p>
               </div>
               {t.examples.length > 0 && (

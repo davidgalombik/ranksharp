@@ -1084,6 +1084,33 @@ class WsRangeItem(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class WsMarketTheme(Base):
+    """A market theme for White Space (2026-12-08): retailer themes from the
+    month's per-retailer in-store analyses that describe the same look,
+    merged. `set_keys` names the exact analyses merged ("<report>-<gen>,..."),
+    so a new retailer run means a fresh merge; `batch` groups one merge.
+    Coverage rows refer to one as trend_id = -id."""
+    __tablename__ = "ws_market_themes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    period_month: Mapped[str] = mapped_column(String(7), nullable=False, index=True)
+    country: Mapped[Optional[str]] = mapped_column(String(2), nullable=True)
+    set_keys: Mapped[str] = mapped_column(Text, nullable=False)
+    batch: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(300), nullable=False)
+    category: Mapped[str] = mapped_column(String(60), nullable=False, default="theme")
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    members: Mapped[list] = mapped_column(JSON, default=list)        # [{trend_id, retailer, name, item_count}]
+    retailer_count: Mapped[int] = mapped_column(Integer, default=0)
+    retailer_total: Mapped[int] = mapped_column(Integer, default=0)  # retailers in the merge
+    item_count: Mapped[int] = mapped_column(Integer, default=0)
+    dominant_colours: Mapped[list] = mapped_column(JSON, default=list)
+    dominant_materials: Mapped[list] = mapped_column(JSON, default=list)
+    dominant_patterns: Mapped[list] = mapped_column(JSON, default=list)
+    dominant_styles: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 class WsTrendBible(Base):
     """Optional Trend Bible upload for a month (2026-11-30). Its directions
     are read once into `notes` and steer the white-space search."""

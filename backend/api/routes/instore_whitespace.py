@@ -20,7 +20,7 @@ from analysis.whitespace import CATEGORIES, GAP_KINDS, RESULTS, file_to_pages
 from api.routes.instore_trends import list_sets
 from database.db import get_db
 from database.models import (InStoreCatalogueImage, InStoreCatalogueItem, InStoreTrend, InStoreTrendExample,
-                             WsMonth, WsRangeItem, WsRangeUpload, WsRec, WsReport, WsRun)
+                             WsMarketTheme, WsMonth, WsRangeItem, WsRangeUpload, WsRec, WsReport, WsRun)
 
 router = APIRouter()
 
@@ -62,16 +62,53 @@ def _set_out(s, is_default: bool) -> dict:
     }
 
 
+COMBINED = 0   # WsMonth.analysis_report_id for "all retailer analyses, combined"
+
+
+def _combined(sets, month: str, is_default: bool) -> Optional[dict]:
+    """The month's per-retailer US analyses read together (2026-12-08): the
+    latest Set per retailer for the month, or for the latest earlier month
+    that has any (a range month before its photos are in)."""
+    per = [s for s in sets if s.country == "US" and s.retailer and s.period_month and s.period_month <= month]
+    if not per:
+        return None
+    period = month if any(s.period_month == month for s in per) else max(s.period_month for s in per)
+    latest: dict[str, object] = {}
+    for s in sorted((s for s in per if s.period_month == period), key=lambda s: s.run_at or datetime.min):
+        latest[s.retailer] = s
+    chosen = sorted(latest.values(), key=lambda s: s.retailer.lower())
+    label_month = datetime.strptime(period, "%Y-%m").strftime("%b %Y")
+    return {
+        "kind": "combined", "report_id": COMBINED, "generation": 0, "period_month": period,
+        "country": "US", "retailer": None, "months_window": None,
+        "run_at": max((s.run_at for s in chosen if s.run_at), default=None).isoformat() if chosen else None,
+        "trend_count": sum(s.trend_count for s in chosen), "item_count": sum(s.item_count for s in chosen),
+        "is_default": is_default,
+        "sets": [{"report_id": s.report_id, "generation": s.generation, "retailer": s.retailer} for s in chosen],
+        "set_keys": ",".join(f"{s.report_id}-{s.generation}" for s in sorted(chosen, key=lambda s: (s.report_id, s.generation))),
+        "label": f"US · All retailer analyses, combined · {label_month} · {len(chosen)} retailers · {sum(s.trend_count for s in chosen)} themes",
+    }
+
+
 async def _resolve_analysis(db: AsyncSession, month: str) -> Optional[dict]:
-    """The Set this month compares against: the one chosen, else US · all
-    retailers · the latest Set that analysed that month (falling back to
-    the latest such Set run in or before the month, then the latest US Set)."""
+    """What this month compares against: the one chosen, else the month's
+    per-retailer analyses combined (how In-store Trends is normally run),
+    else US · all retailers · the latest Set that analysed that month
+    (falling back to the latest such Set run in or before the month, then
+    the latest US Set)."""
     sets = await list_sets(db)
     row = await db.get(WsMonth, month)
-    if row and row.analysis_report_id is not None:
+    if row and row.analysis_report_id == COMBINED:
+        c = _combined(sets, month, False)
+        if c:
+            return c
+    if row and row.analysis_report_id:
         for s in sets:
             if s.report_id == row.analysis_report_id and s.generation == row.analysis_generation:
                 return _set_out(s, False)
+    c = _combined(sets, month, True)
+    if c:
+        return c
     start = datetime.strptime(month, "%Y-%m")
     end = datetime(start.year + (start.month == 12), start.month % 12 + 1, 1)
     us_all = [s for s in sets if s.country == "US" and not s.retailer and s.run_at]
@@ -139,16 +176,24 @@ def _aldi_ids(row: dict, items: list) -> list[int]:
 async def _theme_retailers(db: AsyncSession, trend_ids: list) -> dict[int, list[dict]]:
     """Where each in-store theme was seen: retailers of its example photos,
     most first. A single-retailer analysis gives that retailer."""
-    ids = [t for t in trend_ids if isinstance(t, int)]
+    out: dict[int, list[dict]] = {}
+    market = [-t for t in trend_ids if isinstance(t, int) and t < 0]
+    if market:
+        for mt in (await db.execute(select(WsMarketTheme).where(WsMarketTheme.id.in_(market)))).scalars().all():
+            seen: dict[str, int] = {}
+            for m in mt.members or []:
+                if m.get("retailer"):
+                    seen[m["retailer"]] = seen.get(m["retailer"], 0) + int(m.get("item_count") or 0)
+            out[-mt.id] = [{"name": k, "count": 0, "items": v} for k, v in sorted(seen.items(), key=lambda kv: (-kv[1], kv[0]))]
+    ids = [t for t in trend_ids if isinstance(t, int) and t > 0]
     if not ids:
-        return {}
+        return out
     rows = (await db.execute(
         select(InStoreTrendExample.trend_id, InStoreCatalogueImage.retailer, func.count())
         .join(InStoreCatalogueItem, InStoreCatalogueItem.id == InStoreTrendExample.item_id)
         .join(InStoreCatalogueImage, InStoreCatalogueImage.id == InStoreCatalogueItem.image_id)
         .where(InStoreTrendExample.trend_id.in_(ids), InStoreCatalogueImage.retailer.isnot(None))
         .group_by(InStoreTrendExample.trend_id, InStoreCatalogueImage.retailer))).all()
-    out: dict[int, list[dict]] = {}
     for tid, name, n in rows:
         if name and name.strip():
             out.setdefault(tid, []).append({"name": name.strip(), "count": int(n)})
@@ -181,6 +226,8 @@ async def _detail(db: AsyncSession, r: WsReport) -> dict:
                    "material": i.material, "colour": i.colour, "pattern": i.pattern, "theme": i.theme} for i in items],
         "coverage": [{**row, "aldi_item_ids": _aldi_ids(row, items), "retailers": retailers.get(row.get("trend_id"), [])}
                      for row in (r.coverage or [])],
+        # Combined analyses: how many retailers were read, for "seen at N of M".
+        "retailer_total": len((r.coverage_analysis or {}).get("sets") or []) or None,
         "coverage_analysis": r.coverage_analysis,
         "updated_at": r.updated_at.isoformat() if r.updated_at else None,
         "analysis": await _resolve_analysis(db, r.month),
@@ -219,7 +266,7 @@ async def set_month_analysis(month: str, body: AnalysisBody, db: AsyncSession = 
         row = WsMonth(month=month)
         db.add(row)
     row.analysis_report_id = body.report_id
-    row.analysis_generation = body.generation if body.report_id is not None else None
+    row.analysis_generation = body.generation if body.report_id else None
     row.updated_at = datetime.utcnow()
     await db.commit()
     return {"month": month, "analysis": await _resolve_analysis(db, month)}
@@ -382,7 +429,7 @@ async def _start_coverage(db: AsyncSession, r: WsReport) -> None:
     await db.commit()
     from tasks.ws_tasks import coverage_ws
     try:
-        coverage_ws.delay(r.id, analysis["report_id"], analysis["generation"])
+        coverage_ws.delay(r.id, analysis["report_id"], analysis["generation"])   # 0, 0 = combined
     except Exception as exc:  # noqa: BLE001
         r.coverage_status, r.coverage_error = "failed", f"Could not queue the check: {exc}"
         await db.commit()
@@ -512,7 +559,14 @@ async def get_board(report_id: int, team: Optional[str] = None, db: AsyncSession
     themes = [t for t in (r.coverage or []) if t.get("on")]
     # Up to 4 in-store example photos per theme, as evidence.
     examples: dict[int, list[int]] = {}
-    ids = [t["trend_id"] for t in themes]
+    # Market themes (negative ids) use their member retailer themes' photos,
+    # one retailer at a time so the examples span stores.
+    member_of: dict[int, list[int]] = {}
+    market = [-t["trend_id"] for t in themes if t["trend_id"] < 0]
+    if market:
+        for mt in (await db.execute(select(WsMarketTheme).where(WsMarketTheme.id.in_(market)))).scalars().all():
+            member_of[-mt.id] = [m["trend_id"] for m in (mt.members or []) if m.get("trend_id")]
+    ids = [t["trend_id"] for t in themes if t["trend_id"] > 0] + [m for v in member_of.values() for m in v]
     if ids:
         ex = (await db.execute(
             select(InStoreTrendExample.trend_id, InStoreTrendExample.item_id)
@@ -522,14 +576,25 @@ async def get_board(report_id: int, team: Optional[str] = None, db: AsyncSession
         for tid, iid in ex:
             if len(examples.setdefault(tid, [])) < 4:
                 examples[tid].append(iid)
+    theme_retailers = await _theme_retailers(db, [t["trend_id"] for t in themes])
+    for mid, members in member_of.items():
+        pools = [examples.get(m, []) for m in members]
+        picked: list[int] = []
+        for k in range(4):
+            for pool in pools:
+                if k < len(pool) and len(picked) < 4:
+                    picked.append(pool[k])
+        examples[mid] = picked
     return {
         "report_id": r.id, "category": r.category, "label": CATEGORIES[r.category]["label"], "month": r.month,
         "gaps_approved_at": r.gaps_approved_at.isoformat() if r.gaps_approved_at else None,
         "team": team,
         "teams": [{"key": k, "label": TEAMS[k]["label"],
                    "families": (["candles"] if k == "fragrance" else TEAMS[k]["families"])} for k in teams],
-        "themes": [{**t, "examples": [f"/api/instore-catalogue/items/{i}/image" for i in examples.get(t["trend_id"], [])]}
+        "themes": [{**t, "examples": [f"/api/instore-catalogue/items/{i}/image" for i in examples.get(t["trend_id"], [])],
+                    "retailers": theme_retailers.get(t["trend_id"], [])}
                    for t in themes],
+        "retailer_total": len((r.coverage_analysis or {}).get("sets") or []) or None,
         "runs": [{"id": x.id, "round": x.round, "status": x.status, "progress": x.progress or {}, "stats": {k: v for k, v in (x.stats or {}).items() if k != "queries"},
                   "cost_usd": round(float(x.cost_usd or 0), 2), "searches": x.searches, "fetches": x.fetches, "error": x.error,
                   "created_at": x.created_at.isoformat() if x.created_at else None,

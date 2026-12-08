@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+from types import SimpleNamespace
 
 import structlog
 from sqlalchemy import select as sa_select, func
@@ -86,13 +87,24 @@ def coverage_ws(self, report_id: int, analysis_report_id: int, analysis_generati
         report.coverage_status, report.coverage_error = "running", None
         db.commit()
         try:
-            tr = db.get(InStoreTrendReport, analysis_report_id)
-            if not tr:
-                raise RuntimeError("The in-store analysis chosen for this month no longer exists.")
-            trends = db.execute(sa_select(InStoreTrend).where(
-                InStoreTrend.week_start == tr.week_start, InStoreTrend.generation == analysis_generation)
-                .order_by(InStoreTrend.item_count.desc())).scalars().all()
-            if not trends:
+            market = None
+            if analysis_report_id == 0:
+                # The month's retailer analyses, combined into market themes.
+                market = _market_themes(db, report)
+                theme_dicts = [_market_dict(mt) for mt in market]
+            else:
+                tr = db.get(InStoreTrendReport, analysis_report_id)
+                if not tr:
+                    raise RuntimeError("The in-store analysis chosen for this month no longer exists.")
+                trends = db.execute(sa_select(InStoreTrend).where(
+                    InStoreTrend.week_start == tr.week_start, InStoreTrend.generation == analysis_generation)
+                    .order_by(InStoreTrend.item_count.desc())).scalars().all()
+                theme_dicts = [{"id": t.id, "name": t.name, "category": t.category, "description": t.description,
+                                "momentum": t.momentum, "item_count": t.item_count,
+                                "dominant_colours": t.dominant_colours, "dominant_materials": t.dominant_materials,
+                                "dominant_patterns": t.dominant_patterns, "dominant_styles": t.dominant_styles}
+                               for t in trends]
+            if not theme_dicts:
                 raise RuntimeError("The chosen in-store analysis has no trends.")
             items = db.execute(sa_select(WsRangeItem).where(WsRangeItem.report_id == report_id)
                                .order_by(WsRangeItem.position)).scalars().all()
@@ -100,12 +112,21 @@ def coverage_ws(self, report_id: int, analysis_report_id: int, analysis_generati
                 report.category, month_label(report.month),
                 [{"id": i.id, "name": i.name, "type": i.type, "material": i.material, "colour": i.colour,
                   "pattern": i.pattern, "theme": i.theme} for i in items],
-                [{"id": t.id, "name": t.name, "category": t.category, "description": t.description,
-                  "momentum": t.momentum, "item_count": t.item_count,
-                  "dominant_colours": t.dominant_colours, "dominant_materials": t.dominant_materials,
-                  "dominant_patterns": t.dominant_patterns, "dominant_styles": t.dominant_styles} for t in trends],
+                theme_dicts,
                 ref_id=report_id,
             ))
+            if market is not None:
+                # Strength = how many retailers showed it. A look seen at one
+                # store stays listed but starts switched off.
+                by_id = {-mt.id: mt for mt in market}
+                for row in rows:
+                    mt = by_id.get(row["trend_id"])
+                    if mt:
+                        row["retailer_count"] = mt.retailer_count
+                        row["on"] = bool(row.get("on")) and mt.retailer_count >= 2
+                order = {"thin": 0, "gap": 1, "covered": 2, "no_fit": 3}
+                rows.sort(key=lambda x: (order.get(x["result"], 9), -int(x.get("retailer_count") or 0),
+                                         -int(x.get("item_count") or 0)))
             report = db.get(WsReport, report_id)
             if report.coverage_status == "running":   # not re-queued or reset meanwhile
                 report.coverage = rows
@@ -124,6 +145,83 @@ def coverage_ws(self, report_id: int, analysis_report_id: int, analysis_generati
             return {"status": "failed"}
     finally:
         db.close()
+
+
+# ── Combined retailer analyses (2026-12-08) ──────────────────────────────────
+
+def _top(values: list, n: int = 6) -> list:
+    counts: dict[str, int] = {}
+    for v in values:
+        if v:
+            counts[str(v)] = counts.get(str(v), 0) + 1
+    return [k for k, _ in sorted(counts.items(), key=lambda kv: -kv[1])][:n]
+
+
+def _market_themes(db, report) -> list:
+    """The market themes for the retailer analyses this check compares
+    against: reused when the same analyses were already merged (the three
+    category reports share one merge), else merged now."""
+    import uuid
+    from database.models import WsMarketTheme
+    a = report.coverage_analysis or {}
+    sets, key, period = a.get("sets") or [], a.get("set_keys") or "", a.get("period_month") or report.month
+    if not sets:
+        raise RuntimeError("No retailer analyses to combine for this month.")
+    existing = db.execute(sa_select(WsMarketTheme).where(WsMarketTheme.set_keys == key)
+                          .order_by(WsMarketTheme.id)).scalars().all()
+    if existing:
+        batch = existing[0].batch
+        return [m for m in existing if m.batch == batch]
+
+    trends: list = []
+    for s in sets:
+        tr = db.get(InStoreTrendReport, s["report_id"])
+        if not tr:
+            continue
+        trends += db.execute(sa_select(InStoreTrend).where(
+            InStoreTrend.week_start == tr.week_start, InStoreTrend.generation == s["generation"])).scalars().all()
+    if not trends:
+        raise RuntimeError("The month's retailer analyses have no trends.")
+    by_id = {t.id: t for t in trends}
+    dicts = [{"id": t.id, "retailer": t.retailer, "name": t.name, "category": t.category,
+              "description": t.description, "momentum": t.momentum, "item_count": t.item_count,
+              "dominant_colours": t.dominant_colours, "dominant_materials": t.dominant_materials,
+              "dominant_patterns": t.dominant_patterns, "dominant_styles": t.dominant_styles} for t in trends]
+    groups = asyncio.run(ws.merge_retailer_themes(dicts, month_label(period), ref_id=report.id))
+    total = len({t.retailer for t in trends if t.retailer})
+    batch = uuid.uuid4().hex
+    out = []
+    for g in groups:
+        members = [by_id[i] for i in g["members"] if i in by_id]
+        if not members:
+            continue
+        mt = WsMarketTheme(
+            period_month=period, country="US", set_keys=key, batch=batch, name=g["name"][:300],
+            category=(g["category"] or "theme")[:60], description=g["description"],
+            members=[{"trend_id": m.id, "retailer": m.retailer, "name": m.name, "item_count": m.item_count}
+                     for m in members],
+            retailer_count=len({m.retailer for m in members if m.retailer}), retailer_total=total,
+            item_count=sum(int(m.item_count or 0) for m in members),
+            dominant_colours=_top([v for m in members for v in (m.dominant_colours or [])]),
+            dominant_materials=_top([v for m in members for v in (m.dominant_materials or [])]),
+            dominant_patterns=_top([v for m in members for v in (m.dominant_patterns or [])]),
+            dominant_styles=_top([v for m in members for v in (m.dominant_styles or [])]),
+        )
+        db.add(mt)
+        out.append(mt)
+    db.commit()
+    log.info("ws_market_themes_merged", report_id=report.id, retailer_themes=len(trends), market_themes=len(out))
+    return out
+
+
+def _market_dict(mt) -> dict:
+    stores = sorted({m["retailer"] for m in (mt.members or []) if m.get("retailer")})
+    return {"id": -mt.id, "name": mt.name, "category": mt.category,
+            "description": f"{mt.description} Seen at {mt.retailer_count} of {mt.retailer_total} retailers: "
+                           f"{', '.join(stores[:12])}{' and more' if len(stores) > 12 else ''}.",
+            "momentum": None, "item_count": mt.item_count,
+            "dominant_colours": mt.dominant_colours, "dominant_materials": mt.dominant_materials,
+            "dominant_patterns": mt.dominant_patterns, "dominant_styles": mt.dominant_styles}
 
 
 # ── Step 3: white-space search (2026-11-30) ──────────────────────────────────
@@ -192,7 +290,14 @@ def run_ws_round(self, run_id: int) -> dict:
         db.commit()
 
         trends = {t.id: t for t in db.execute(sa_select(InStoreTrend).where(
-            InStoreTrend.id.in_([t["trend_id"] for t in themes] or [0]))).scalars().all()}
+            InStoreTrend.id.in_([t["trend_id"] for t in themes if t["trend_id"] > 0] or [0]))).scalars().all()}
+        from database.models import WsMarketTheme
+        market_ids = [-t["trend_id"] for t in themes if t["trend_id"] < 0]
+        for mt in (db.execute(sa_select(WsMarketTheme).where(WsMarketTheme.id.in_(market_ids))).scalars().all()
+                   if market_ids else []):
+            d = _market_dict(mt)   # a copy: carries "seen at N retailers" into the search, never saved
+            trends[-mt.id] = SimpleNamespace(description=d["description"], dominant_colours=d["dominant_colours"],
+                                             dominant_materials=d["dominant_materials"])
         items = [{"name": i.name, "type": i.type, "material": i.material, "colour": i.colour, "pattern": i.pattern}
                  for i in db.execute(sa_select(WsRangeItem).where(WsRangeItem.report_id == report.id)
                                      .order_by(WsRangeItem.position)).scalars().all()]
