@@ -333,6 +333,20 @@ function ReportView({ reportId, step, onNavigate }: {
   );
 }
 
+// One colour per retailer, the same everywhere it appears, so a retailer is
+// easy to spot down the table.
+const RETAILER_COLOURS = [
+  "bg-sky-100 text-sky-900", "bg-amber-100 text-amber-900", "bg-emerald-100 text-emerald-900",
+  "bg-rose-100 text-rose-900", "bg-violet-100 text-violet-900", "bg-teal-100 text-teal-900",
+  "bg-orange-100 text-orange-900", "bg-lime-100 text-lime-900", "bg-fuchsia-100 text-fuchsia-900",
+  "bg-indigo-100 text-indigo-900",
+];
+function retailerColour(name: string): string {
+  let h = 0;
+  for (const ch of name.toLowerCase()) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return RETAILER_COLOURS[h % RETAILER_COLOURS.length];
+}
+
 // ── Step 1: ALDI range ────────────────────────────────────────────────────────
 
 function Thumb({ upload, bbox, size = "w-11 h-11", title }: { upload?: Upload; bbox?: number[] | null; size?: string; title?: string }) {
@@ -648,14 +662,15 @@ function GapsStep({ d, setD, onBackToRange }: { d: ReportDetail; setD: (d: Repor
                   <div className="font-semibold text-stone-900">{r.theme}</div>
                   <div className="text-xs text-stone-500">{r.theme_type ?? "theme"} · {r.item_count} items in store</div>
                   {r.retailers && r.retailers.length > 0 && (
-                    <div className="text-xs text-stone-700 mt-0.5">
-                      <span className="text-stone-500">Seen at </span>
-                      <span className="font-semibold">
-                        {r.retailers.length === 1
-                          ? r.retailers[0].name
-                          : r.retailers.slice(0, 3).map((x) => `${x.name} (${x.count})`).join(", ")
-                            + (r.retailers.length > 3 ? ` +${r.retailers.length - 3} more` : "")}
-                      </span>
+                    <div className="flex flex-wrap items-center gap-1 mt-1">
+                      <span className="text-xs text-stone-500">Seen at</span>
+                      {r.retailers.slice(0, 3).map((x) => (
+                        <span key={x.name} className={clsx("px-2 py-0.5 rounded-full text-[11px] font-semibold", retailerColour(x.name))}
+                              title={x.count ? `${x.count} example photo${x.count === 1 ? "" : "s"} from ${x.name}` : x.name}>
+                          {x.name}{r.retailers!.length > 1 && x.count ? ` · ${x.count}` : ""}
+                        </span>
+                      ))}
+                      {r.retailers.length > 3 && <span className="text-[11px] text-stone-500">+{r.retailers.length - 3} more</span>}
                     </div>
                   )}
                   {r.reason && <div className="text-xs text-stone-500 mt-1 italic">{r.reason}</div>}
