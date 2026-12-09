@@ -576,7 +576,6 @@ async def get_board(report_id: int, team: Optional[str] = None, db: AsyncSession
         for tid, iid in ex:
             if len(examples.setdefault(tid, [])) < 4:
                 examples[tid].append(iid)
-    theme_retailers = await _theme_retailers(db, [t["trend_id"] for t in themes])
     for mid, members in member_of.items():
         pools = [examples.get(m, []) for m in members]
         picked: list[int] = []
@@ -585,6 +584,17 @@ async def get_board(report_id: int, team: Optional[str] = None, db: AsyncSession
                 if k < len(pool) and len(picked) < 4:
                     picked.append(pool[k])
         examples[mid] = picked
+    theme_retailers = await _theme_retailers(db, [t["trend_id"] for t in themes])
+    # Each example's full shelf photo, for the click-to-enlarge viewer (2026-12-09).
+    shown_items = {i for t in themes for i in examples.get(t["trend_id"], [])}
+    photo_of: dict[int, dict] = {}
+    if shown_items:
+        for iid, img_id, ret in (await db.execute(
+                select(InStoreCatalogueItem.id, InStoreCatalogueImage.id, InStoreCatalogueImage.retailer)
+                .join(InStoreCatalogueImage, InStoreCatalogueImage.id == InStoreCatalogueItem.image_id)
+                .where(InStoreCatalogueItem.id.in_(shown_items)))).all():
+            photo_of[iid] = {"crop": f"/api/instore-catalogue/items/{iid}/image",
+                             "full": f"/api/instore-catalogue/images/{img_id}/file", "retailer": ret}
     return {
         "report_id": r.id, "category": r.category, "label": CATEGORIES[r.category]["label"], "month": r.month,
         "gaps_approved_at": r.gaps_approved_at.isoformat() if r.gaps_approved_at else None,
@@ -592,6 +602,7 @@ async def get_board(report_id: int, team: Optional[str] = None, db: AsyncSession
         "teams": [{"key": k, "label": TEAMS[k]["label"],
                    "families": (["candles"] if k == "fragrance" else TEAMS[k]["families"])} for k in teams],
         "themes": [{**t, "examples": [f"/api/instore-catalogue/items/{i}/image" for i in examples.get(t["trend_id"], [])],
+                    "example_photos": [photo_of[i] for i in examples.get(t["trend_id"], []) if i in photo_of],
                     "retailers": theme_retailers.get(t["trend_id"], [])}
                    for t in themes],
         "retailer_total": len((r.coverage_analysis or {}).get("sets") or []) or None,
