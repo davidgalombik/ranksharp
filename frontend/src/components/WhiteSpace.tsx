@@ -831,10 +831,11 @@ interface WsRunOut {
   id: number; round: number; status: string; progress: { themes?: ThemeProgress[] }; cost_usd: number; searches: number; fetches: number;
   error: string | null; created_at: string | null; started_at: string | null; finished_at: string | null; recs: WsRec[];
 }
+interface ExamplePhoto { crop: string; full: string; retailer: string | null }
 interface Board {
   report_id: number; label: string; month: string; team: string;
   teams: { key: string; label: string; families: string[] }[];
-  themes: (CoverageRow & { examples: string[] })[]; runs: WsRunOut[]; retailer_total?: number | null;
+  themes: (CoverageRow & { examples: string[]; example_photos?: ExamplePhoto[] })[]; runs: WsRunOut[]; retailer_total?: number | null;
 }
 const STATE_LABEL: Record<string, string> = {
   queued: "Waiting", planning: "Writing searches", searching: "Searching retailers", checking: "Checking product pages",
@@ -852,7 +853,9 @@ function BoardStep({ reportId }: { reportId: number }) {
   const [view, setView] = useState<number | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
-  const [openMisses, setOpenMisses] = useState<Record<number, boolean>>({});
+  // Near misses start open (2026-12-09); this records the ones the user closed.
+  const [closedMisses, setClosedMisses] = useState<Record<number, boolean>>({});
+  const [viewer, setViewer] = useState<{ photos: ExamplePhoto[]; i: number; theme: string } | null>(null);
   const [, tick] = useState(0);
 
   const load = useCallback(async () => {
@@ -1012,14 +1015,24 @@ function BoardStep({ reportId }: { reportId: number }) {
                 <SeenAt retailers={t.retailers} count={t.retailer_count} total={b.retailer_total} />
                 <p className="text-xs text-stone-500">In ALDI&apos;s range: {t.aldi_match}</p>
               </div>
-              {t.examples.length > 0 && (
-                <div className="flex gap-1.5" aria-label="In-store examples">
-                  {t.examples.map((u) => (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img key={u} src={`${API_BASE}${u}`} alt="In-store example" title="Seen in store" className="w-12 h-12 rounded-lg object-cover bg-stone-100" />
-                  ))}
-                </div>
-              )}
+              {t.examples.length > 0 && (() => {
+                const photos: ExamplePhoto[] = t.example_photos?.length
+                  ? t.example_photos
+                  : t.examples.map((u) => ({ crop: u, full: u, retailer: null }));
+                return (
+                  <div className="flex gap-1.5" aria-label="In-store examples">
+                    {photos.map((ph, i) => (
+                      <button key={ph.crop} type="button" onClick={() => setViewer({ photos, i, theme: t.theme })}
+                              aria-label={`Enlarge in-store photo ${i + 1}${ph.retailer ? ` from ${ph.retailer}` : ""}`}
+                              title={`Seen in store${ph.retailer ? ` at ${ph.retailer}` : ""} · click to enlarge`}
+                              className="rounded-lg overflow-hidden ring-offset-1 hover:ring-2 hover:ring-stone-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={`${API_BASE}${ph.crop}`} alt="" className="w-12 h-12 object-cover bg-stone-100" />
+                      </button>
+                    ))}
+                  </div>
+                );
+              })()}
             </div>
             {t.search_ideas.length > 0 && (
               <div className="flex flex-wrap gap-1.5">{t.search_ideas.map((s) => <span key={s} className="px-2.5 py-0.5 rounded-full bg-stone-900 text-white text-xs font-semibold">{s}</span>)}</div>
@@ -1033,10 +1046,10 @@ function BoardStep({ reportId }: { reportId: number }) {
             )}
             {tm.length > 0 && (
               <div className="space-y-2">
-                <button type="button" onClick={() => setOpenMisses((o) => ({ ...o, [t.trend_id]: !o[t.trend_id] }))} className="text-xs font-semibold text-stone-600 hover:text-stone-900">
-                  {openMisses[t.trend_id] ? "▾" : "▸"} {tm.length} near miss{tm.length === 1 ? "" : "es"} · close calls; a Good tells the next round you&apos;d take it anyway
+                <button type="button" onClick={() => setClosedMisses((o) => ({ ...o, [t.trend_id]: !o[t.trend_id] }))} className="text-xs font-semibold text-stone-600 hover:text-stone-900">
+                  {!closedMisses[t.trend_id] ? "▾" : "▸"} {tm.length} near miss{tm.length === 1 ? "" : "es"} · close calls; a Good tells the next round you&apos;d take it anyway
                 </button>
-                {openMisses[t.trend_id] && (
+                {!closedMisses[t.trend_id] && (
                   <ul className="space-y-1.5">
                     {tm.map((x) => (
                       <li key={x.id} className="flex flex-wrap items-center gap-2 border border-stone-200 rounded-lg px-3 py-2 text-sm">
@@ -1053,6 +1066,65 @@ function BoardStep({ reportId }: { reportId: number }) {
           </section>
         );
       })}
+      {viewer && <PhotoViewer {...viewer} onClose={() => setViewer(null)} onMove={(i) => setViewer({ ...viewer, i })} />}
+    </div>
+  );
+}
+
+// Full shelf photo for an in-store example, with the crop that was matched,
+// its retailer, and arrows / keys to step through the theme's photos.
+function PhotoViewer({ photos, i, theme, onClose, onMove }: {
+  photos: ExamplePhoto[]; i: number; theme: string; onClose: () => void; onMove: (i: number) => void;
+}) {
+  const ph = photos[i];
+  const [full, setFull] = useState(true);
+  useEffect(() => { setFull(true); }, [i]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+      if (e.key === "ArrowRight" && i < photos.length - 1) onMove(i + 1);
+      if (e.key === "ArrowLeft" && i > 0) onMove(i - 1);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [i, photos.length, onClose, onMove]);
+  return (
+    <div role="dialog" aria-modal="true" aria-label={`In-store photo for ${theme}`}
+         className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4" onClick={onClose}>
+      <div className="relative bg-white rounded-2xl max-w-5xl w-full max-h-[92vh] flex flex-col overflow-hidden" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-stone-200">
+          <div className="text-sm">
+            <span className="font-bold text-stone-900">{theme}</span>
+            {ph.retailer && <span className={clsx("ml-2 px-2 py-0.5 rounded-full text-[11px] font-semibold", retailerColour(ph.retailer))}>{ph.retailer}</span>}
+            <span className="ml-2 text-xs text-stone-500">{i + 1} of {photos.length}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            {ph.full !== ph.crop && (
+              <div className="flex rounded-lg border border-stone-200 p-0.5 text-xs" role="group" aria-label="View">
+                <button type="button" onClick={() => setFull(true)} aria-pressed={full}
+                        className={clsx("px-2.5 py-1 rounded-md", full ? "bg-stone-900 text-white font-semibold" : "text-stone-600")}>Full photo</button>
+                <button type="button" onClick={() => setFull(false)} aria-pressed={!full}
+                        className={clsx("px-2.5 py-1 rounded-md", !full ? "bg-stone-900 text-white font-semibold" : "text-stone-600")}>Product</button>
+              </div>
+            )}
+            <a href={`${API_BASE}${full ? ph.full : ph.crop}`} target="_blank" rel="noopener noreferrer" className="text-xs font-semibold text-blue-700 hover:underline">Open in new tab</a>
+            <button type="button" onClick={onClose} aria-label="Close" className="w-8 h-8 rounded-lg text-xl text-stone-600 hover:bg-stone-100">×</button>
+          </div>
+        </div>
+        <div className="relative flex-1 min-h-[50vh] bg-stone-900 flex items-center justify-center">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img key={`${i}-${full}`} src={`${API_BASE}${full ? ph.full : ph.crop}`} alt={`In-store photo${ph.retailer ? ` at ${ph.retailer}` : ""}`}
+               className="max-w-full max-h-[80vh] object-contain" />
+          {i > 0 && (
+            <button type="button" onClick={() => onMove(i - 1)} aria-label="Previous photo"
+                    className="absolute left-2 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/90 text-xl font-bold hover:bg-white">‹</button>
+          )}
+          {i < photos.length - 1 && (
+            <button type="button" onClick={() => onMove(i + 1)} aria-label="Next photo"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/90 text-xl font-bold hover:bg-white">›</button>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
