@@ -398,7 +398,9 @@ function InStoreTrendsPageInner() {
   const router = useRouter();
 
   const [report, setReport] = useState<InStoreReport | null>(null);
-  const [reports, setReports] = useState<InStoreReport[]>([]);
+  // /sets has arrived. Until then (and until the month buttons know which
+  // month to open) the page shows a loading state, not "no reports yet".
+  const [metaLoaded, setMetaLoaded] = useState(false);
   const [sets, setSets] = useState<InStoreSet[]>([]);
   const [scope, setScope] = useState<ScopeCounts | null>(null);
   const [loading, setLoading] = useState(true);
@@ -484,8 +486,8 @@ function InStoreTrendsPageInner() {
     if (retailerFilter !== null) params.set("retailer", retailerFilter);
     fetch(`${API_BASE}/api/instore-trends/month-counts?${params.toString()}`, { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => { if (!cancelled) setMonthCounts(d); })
-      .catch(() => { if (!cancelled) setMonthCounts(null); });
+      .then((d) => { if (!cancelled) setMonthCounts(d ?? []); })
+      .catch(() => { if (!cancelled) setMonthCounts([]); });
     return () => { cancelled = true; };
   }, [countryFilter, retailerFilter, sets]);
 
@@ -527,18 +529,18 @@ function InStoreTrendsPageInner() {
   const effectiveKey = effectiveSet ? setKey(effectiveSet) : undefined;
 
   const loadMeta = useCallback(async () => {
-    // Sets list + report list — needed to decide what to fetch below.
-    // Kept separate from the specific-Set fetch so a pill click that
-    // changes the horizon doesn't force re-downloading /sets.
+    // The Sets list — needed to decide what to fetch below. Kept separate
+    // from the specific-Set fetch so a month click doesn't re-download it.
+    // (2026-12-11: no longer waits for /?limit=20, which built 20 full
+    // reports with every trend and match just to show the Clear all button
+    // and held the page on "no reports yet" for 5–10 s.)
     try {
-      const [listRes, setsRes] = await Promise.all([
-        fetch(`${API_BASE}/api/instore-trends/?limit=20`, { cache: "no-store" }),
-        fetch(`${API_BASE}/api/instore-trends/sets`, { cache: "no-store" }),
-      ]);
-      if (listRes.ok) setReports(await listRes.json());
+      const setsRes = await fetch(`${API_BASE}/api/instore-trends/sets`, { cache: "no-store" });
       if (setsRes.ok) setSets(await setsRes.json());
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMetaLoaded(true);
     }
   }, []);
 
@@ -573,7 +575,10 @@ function InStoreTrendsPageInner() {
   }, [loadMeta]);
 
   useEffect(() => { loadMeta(); }, [loadMeta]);
-  useEffect(() => { loadReport(effectiveKey); }, [loadReport, effectiveKey]);
+  // Wait until the Sets and the month to open are known, so the page never
+  // flashes an empty state while they load.
+  const ready = metaLoaded && (monthFromUrl !== null || monthCounts !== null);
+  useEffect(() => { if (ready) loadReport(effectiveKey); }, [ready, loadReport, effectiveKey]);
 
   // Poll the running task
   useEffect(() => {
@@ -706,7 +711,7 @@ function InStoreTrendsPageInner() {
               {report ? "Run new analysis" : "Run analysis"}
             </button>
           )}
-          {reports.length > 0 && !running && (
+          {sets.length > 0 && !running && (
             <button
               onClick={clearAll}
               className="px-3 py-1.5 rounded-lg border border-red-200 text-red-700 text-sm font-medium hover:border-red-400"
@@ -1012,7 +1017,12 @@ function InStoreTrendsPageInner() {
       )}
 
       {/* Trends */}
-      {loading ? (
+      {loading || !ready ? (
+        <div className="space-y-3" role="status" aria-live="polite">
+        <p className="flex items-center gap-2 text-sm text-stone-500">
+          <span className="w-4 h-4 rounded-full border-2 border-stone-300 border-t-stone-700 animate-spin" aria-hidden="true" />
+          {!ready ? "Loading analyses…" : "Loading the analysis…"}
+        </p>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
           {Array.from({ length: 6 }).map((_, i) => (
             <div key={i} className="bg-white border border-stone-200 rounded-xl overflow-hidden animate-pulse">
@@ -1024,6 +1034,7 @@ function InStoreTrendsPageInner() {
               </div>
             </div>
           ))}
+        </div>
         </div>
       ) : !report ? (
         // Two distinct empty states: no runs at ALL vs no runs at the
