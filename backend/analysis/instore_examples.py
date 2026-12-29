@@ -41,8 +41,32 @@ KEY_GROUP = {"colour": "colours", "color": "colours", "material": "materials",
              "pattern": "patterns", "style": "styles"}
 
 
+def _stem(t: str) -> str:
+    """tumblers → tumbler, glasses → glass, boxes → box (both sides alike)."""
+    if t.endswith("ies") and len(t) > 4:
+        return t[:-3] + "y"
+    if t.endswith(("sses", "xes", "ches", "shes")):
+        return t[:-2]
+    if t.endswith("s") and not t.endswith("ss") and len(t) > 3:
+        return t[:-1]
+    return t
+
+
 def _tokens(s: str) -> set[str]:
-    return {t for t in re.findall(r"[a-z]+", (s or "").lower()) if len(t) >= 3 and t not in GENERIC}
+    return {_stem(t) for t in re.findall(r"[a-z]+", (s or "").lower()) if len(t) >= 3 and t not in GENERIC}
+
+
+# Crops covering more than this share of the shelf photo are a table or a
+# wall, not a product, and read as an unrelated photo on the trend card.
+MAX_CROP_AREA = 0.5
+
+
+def _crop_area(item) -> float:
+    b = getattr(item, "bbox", None)
+    try:
+        return float(b[2]) * float(b[3]) if b and len(b) == 4 else 0.0
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _matches(trend_vals: Iterable[str], item_vals: Iterable[str]) -> int:
@@ -66,8 +90,11 @@ def _matches(trend_vals: Iterable[str], item_vals: Iterable[str]) -> int:
 def score_item(trend: dict, item, supporting: bool) -> tuple[float, bool]:
     """(score, qualifies) for one catalogue item against a trend.
     `trend` has name, category and dominant_* lists. An item qualifies when
-    it carries the trend's defining attribute (its category's group), or,
-    for season / theme / form trends, when it matches on two or more."""
+    it carries the trend's defining attribute (its category's group). For a
+    product-form trend ("Printed travel tumblers") the item must be that
+    product: a name word or the taxonomy matches. For season / theme trends
+    it needs a name word, the taxonomy, or two non-colour matches - colours
+    alone (brown, pink, white...) match nearly anything. (2026-12-29)"""
     groups = {
         "colours": (trend.get("dominant_colours") or [], item.colours or []),
         "materials": (trend.get("dominant_materials") or [], item.materials or []),
@@ -75,28 +102,39 @@ def score_item(trend: dict, item, supporting: bool) -> tuple[float, bool]:
         "styles": (trend.get("dominant_styles") or [], item.style_tags or []),
     }
     key = KEY_GROUP.get(str(trend.get("category") or "").lower())
-    score, key_hit = 0.0, 0
+    score, key_hit, non_colour = 0.0, 0, 0
     for g, (tv, iv) in groups.items():
         m = _matches(tv, iv)
         score += m * (3.0 if g == key else 1.0)
         if g == key:
             key_hit = m
+        if g != "colours":
+            non_colour += m
     # Taxonomy: "Tabletop > Serveware" vs the item's category / subcategory.
     tax_item = [x for x in (getattr(item, "category", None), getattr(item, "subcategory", None),
                             getattr(item, "product_segment", None)) if x]
-    score += 0.5 * _matches([p.strip() for t in (trend.get("dominant_taxonomy") or []) for p in str(t).split(">")],
-                            tax_item)
-    # The trend's name words in the product name ("gingerbread", "tartan").
-    name_hits = _tokens(trend.get("name", "")) & _tokens(getattr(item, "product_name", "") or "")
-    score += 1.0 * len(name_hits)
+    tax_hit = _matches([p.strip() for t in (trend.get("dominant_taxonomy") or []) for p in str(t).split(">")],
+                       tax_item)
+    score += 0.5 * tax_hit
+    # The trend's name words in the product name or its segment
+    # ("tumbler", "gingerbread", "tartan").
+    item_words = _tokens(getattr(item, "product_name", "") or "") | _tokens(getattr(item, "product_segment", "") or "") \
+        | _tokens(getattr(item, "subcategory", "") or "")
+    name_hits = _tokens(trend.get("name", "")) & item_words
+    score += 2.0 * len(name_hits)
     if supporting:
         score += 1.0
     if getattr(item, "prominence", None) == "hero":
         score += 0.5
+    cat = str(trend.get("category") or "").lower()
     if key and groups[key][0]:
         qualifies = key_hit >= 1
+    elif cat in ("product_form", "form", "shape", "product"):
+        qualifies = bool(name_hits) or tax_hit >= 1
     else:
-        qualifies = score - (1.0 if supporting else 0) - (0.5 if getattr(item, "prominence", None) == "hero" else 0) >= 2
+        qualifies = bool(name_hits) or tax_hit >= 1 or non_colour >= 2
+    if _crop_area(item) > MAX_CROP_AREA:
+        qualifies, score = False, score - 5.0
     return score, qualifies
 
 
@@ -143,14 +181,16 @@ def select_examples(trend: dict, candidates: list[dict], supporting_ids: set[int
     take([r for r in scored if r[1]], chosen, per_photo, allow_used=False)
     key = KEY_GROUP.get(str(trend.get("category") or "").lower())
     keyed = bool(key and trend.get(f"dominant_{key}" if key != "styles" else "dominant_styles"))
-    if len(chosen) < MIN_QUALIFIED and not keyed:
+    product_form = str(trend.get("category") or "").lower() in ("product_form", "form", "shape", "product")
+    if len(chosen) < MIN_QUALIFIED and not keyed and not product_form:
         # Season / theme / form trends have no single defining attribute:
         # top up with the best-matching items of the cited clusters. A colour,
         # material, pattern or style trend shows only items that carry it -
         # fewer right photos beat a full row with wrong ones.
         take([r for r in scored if r[2] in supporting_ids and r[0] > 1.0], chosen, per_photo, allow_used=False)
     if not chosen:
-        take([r for r in scored if r[1] or r[2] in supporting_ids], chosen, per_photo, allow_used=True)
+        # Nothing qualified: the best cited items, never a whole-shelf crop.
+        take([r for r in scored if (r[1] or r[2] in supporting_ids) and r[0] > -1], chosen, per_photo, allow_used=True)
     return chosen
 
 
@@ -177,7 +217,8 @@ async def _scope_items(db: AsyncSession, t) -> list[dict]:
                                InStoreCatalogueItem.category, InStoreCatalogueItem.subcategory,
                                InStoreCatalogueItem.product_segment, InStoreCatalogueItem.prominence,
                                InStoreCatalogueItem.colours, InStoreCatalogueItem.materials,
-                               InStoreCatalogueItem.patterns, InStoreCatalogueItem.style_tags),
+                               InStoreCatalogueItem.patterns, InStoreCatalogueItem.style_tags,
+                               InStoreCatalogueItem.bbox),
                      load_only(InStoreCatalogueImage.id, InStoreCatalogueImage.retailer))
             .where(and_(InStoreCatalogueItem.embedding.isnot(None),
                         InStoreCatalogueItem.prominence.in_(["hero", "main"]))))
