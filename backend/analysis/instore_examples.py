@@ -6,7 +6,8 @@ trend ("Gold metallic accents") drew photos of items that were not gold at
 all. Now every candidate item is scored against the trend's own attributes
 (the colours, materials, patterns and styles Claude gave it, and the
 attributes the photo reading gave each item), and only items that carry the
-trend's defining attribute are shown, best first, at most two per shelf
+trend's defining attribute, and only hero items (the product the photo is
+about), are shown, best first, at most two per shelf
 photo, and one photo per product per retailer (the same product shot on
 two visits is a duplicate). No AI call: it reuses what is already stored.
 """
@@ -150,6 +151,9 @@ def select_examples(trend: dict, candidates: list[dict], supporting_ids: set[int
     """Item ids to show for a trend, best first. `candidates` are
     {"item", "image"} dicts (every analysed item in the run's scope);
     `supporting_ids` the items of the clusters Claude cited."""
+    # Only hero items (2026-12-29): the product the photo is about, not one
+    # in the background. A trend with no hero match shows fewer photos.
+    candidates = [c for c in candidates if getattr(c["item"], "prominence", None) == "hero"]
     scored = []
     for c in candidates:
         it = c["item"]
