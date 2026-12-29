@@ -277,6 +277,31 @@ async def scope_counts(
     )
 
 
+@router.post("/reselect-examples")
+async def reselect_examples_route(
+    report_id: Optional[int] = None,
+    generation: Optional[int] = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """Re-pick example photos with the attribute-matched selection
+    (2026-12-29). With report_id + generation: that Set, done now. Without:
+    every Set, in the background (no AI calls, free)."""
+    if report_id is None:
+        from tasks.analysis_tasks import reselect_instore_examples_task
+        task = reselect_instore_examples_task.apply_async(queue="reports")
+        return {"status": "queued", "task_id": task.id}
+    from analysis.instore_examples import reselect_examples
+    report = await db.get(InStoreTrendReport, report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Report not found")
+    trends = (await db.execute(select(InStoreTrend).where(
+        InStoreTrend.week_start == report.week_start,
+        InStoreTrend.generation == (generation or 1)))).scalars().all()
+    if not trends:
+        raise HTTPException(status_code=404, detail="That analysis has no trends")
+    return {"status": "done", **(await reselect_examples(db, trends))}
+
+
 class MonthCountOut(BaseModel):
     month: str          # "YYYY-MM"
     item_count: int     # analysable items (hero/main, embedded) shot that month

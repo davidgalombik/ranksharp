@@ -648,6 +648,24 @@ function InStoreTrendsPageInner() {
     }
   };
 
+  const [repicking, setRepicking] = useState(false);
+  const [repickNote, setRepickNote] = useState<string | null>(null);
+  const repick = async (s: InStoreSet | null) => {
+    if (!s && !confirm("Re-pick the example photos of every in-store analysis? It runs in the background and takes a few minutes. No AI cost.")) return;
+    setRepicking(true); setRepickNote(null);
+    try {
+      const qs = s ? `?report_id=${s.report_id}&generation=${s.generation}` : "";
+      const res = await fetch(`${API_BASE}/api/instore-trends/reselect-examples${qs}`, { method: "POST" });
+      if (!res.ok) throw new Error(await res.text());
+      if (s) { await loadReport(setKey(s)); setRepickNote("Photos re-picked for this analysis."); }
+      else setRepickNote("Re-picking photos for every analysis in the background. Refresh in a few minutes.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRepicking(false);
+    }
+  };
+
   const clearAll = async () => {
     if (!confirm("Delete every in-store trend report and trend? This can't be undone.")) return;
     try {
@@ -1013,6 +1031,21 @@ function InStoreTrendsPageInner() {
               the meta row above. The summary carries the actual
               value from Claude. */}
           <p className="text-sm text-stone-600">{report.summary}</p>
+          {/* Re-pick example photos with the attribute-matched selection
+              (2026-12-29). Free: no AI calls. */}
+          {effectiveSet && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-xs">
+              <button type="button" disabled={repicking} onClick={() => repick(effectiveSet)}
+                      className="font-semibold text-blue-700 hover:underline disabled:opacity-50">
+                {repicking ? "Re-picking photos…" : "↻ Re-pick example photos"}
+              </button>
+              <button type="button" disabled={repicking} onClick={() => repick(null)}
+                      className="text-stone-500 hover:underline disabled:opacity-50">
+                for every analysis
+              </button>
+              {repickNote && <span className="text-stone-500">{repickNote}</span>}
+            </div>
+          )}
         </div>
       )}
 
