@@ -321,6 +321,22 @@ async def _run_instore_trend_analysis(task, months_window=None, country=None, re
             )
 
 
+@app.task(bind=True, queue="reports")
+def reselect_instore_examples_task(self):
+    """Re-pick example photos for every in-store trend Set with the
+    attribute-matched selection (2026-12-29). No AI calls."""
+    async def _run():
+        from database.db import AsyncSessionLocal, async_engine
+        from analysis.instore_examples import reselect_examples
+        from database.models import InStoreTrend
+        from sqlalchemy import select as sa_select
+        await async_engine.dispose()
+        async with AsyncSessionLocal() as session:
+            trends = (await session.execute(sa_select(InStoreTrend))).scalars().all()
+            return await reselect_examples(session, trends)
+    return asyncio.run(_run())
+
+
 @app.task(queue="analysis")
 def backfill_product_embeddings(force: bool = False):
     """Walk every analysed online Product and refresh its embedding via Voyage,

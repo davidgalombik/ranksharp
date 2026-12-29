@@ -706,34 +706,27 @@ class InStoreTrendEngine:
         used_ids: set[int],
         max_examples: int = 12,
     ):
-        """Pick up to N representative items from the supporting clusters."""
-        supporting = td.get("supporting_cluster_indices") or []
-        candidate_ids: list[int] = []
-        for idx in supporting:
+        """Pick up to N items that actually show the trend (2026-12-29).
+
+        Was a random sample of the supporting clusters, which for a
+        cross-cutting trend ("Gold metallic accents") showed items that were
+        not gold. Now every analysed item in the run is scored against the
+        trend's attributes; supporting-cluster items get a bonus. See
+        analysis/instore_examples.py."""
+        from analysis.instore_examples import select_examples
+        supporting_ids: set[int] = set()
+        for idx in td.get("supporting_cluster_indices") or []:
             if 0 <= idx < len(clusters):
-                candidate_ids.extend(clusters[idx]["item_ids"])
-
-        if not candidate_ids:
+                supporting_ids.update(clusters[idx]["item_ids"])
+        chosen = select_examples(
+            {"name": trend.name, "category": trend.category, "dominant_colours": trend.dominant_colours or [],
+             "dominant_materials": trend.dominant_materials or [], "dominant_patterns": trend.dominant_patterns or [],
+             "dominant_styles": trend.dominant_styles or [], "dominant_taxonomy": trend.dominant_taxonomy or []},
+            list(items_by_id.values()), supporting_ids, used_ids, max_n=max_examples,
+        )
+        if not chosen:
             return
-
-        random.shuffle(candidate_ids)
-        chosen: list[int] = []
-        for iid in candidate_ids:
-            if iid in used_ids:
-                continue
-            if iid in chosen:
-                continue
-            if iid not in items_by_id:
-                continue
-            chosen.append(iid)
-            used_ids.add(iid)
-            if len(chosen) >= max_examples:
-                break
-
-        # If we couldn't find unique items (re-runs of generation N), fall back
-        # to allowing some reuse — better to show *something*.
-        if not chosen and candidate_ids:
-            chosen = candidate_ids[:max_examples]
+        used_ids.update(chosen)
 
         item_count = 0
         for i, iid in enumerate(chosen):
