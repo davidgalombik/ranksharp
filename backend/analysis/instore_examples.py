@@ -35,6 +35,9 @@ GENERIC = {
     "multicolor", "multicolour", "tone", "toned", "finish", "style", "look", "accent", "accents",
     "classic", "modern", "simple", "elevated", "rich", "neutral", "colour", "color", "print", "and",
     "with", "the", "for", "connector", "trend", "theme", "items", "products", "decor", "home",
+    # Words trend names use about the trend itself, not the product (2026-12-29).
+    "new", "emerging", "emerge", "dominant", "story", "capsule", "noted", "prominent", "strong", "focus",
+    "shifting", "alongside", "across", "led", "lingering", "spanning", "everywhere", "statement",
 }
 
 # The trend's category says which attribute defines it.
@@ -94,8 +97,8 @@ def score_item(trend: dict, item, supporting: bool) -> tuple[float, bool]:
     it carries the trend's defining attribute (its category's group). For a
     product-form trend ("Printed travel tumblers") the item must be that
     product: a name word or the taxonomy matches. For season / theme trends
-    it needs a name word, the taxonomy, or two non-colour matches - colours
-    alone (brown, pink, white...) match nearly anything. (2026-12-29)"""
+    it needs a word of the trend's name ("year", "harvest") in the product's
+    name, segment or style tags. (2026-12-29)"""
     groups = {
         "colours": (trend.get("dominant_colours") or [], item.colours or []),
         "materials": (trend.get("dominant_materials") or [], item.materials or []),
@@ -120,7 +123,8 @@ def score_item(trend: dict, item, supporting: bool) -> tuple[float, bool]:
     # The trend's name words in the product name or its segment
     # ("tumbler", "gingerbread", "tartan").
     item_words = _tokens(getattr(item, "product_name", "") or "") | _tokens(getattr(item, "product_segment", "") or "") \
-        | _tokens(getattr(item, "subcategory", "") or "")
+        | _tokens(getattr(item, "subcategory", "") or "") \
+        | set().union(set(), *(_tokens(str(v)) for v in (item.style_tags or []) + (item.patterns or [])))
     name_hits = _tokens(trend.get("name", "")) & item_words
     score += 2.0 * len(name_hits)
     if supporting:
@@ -133,7 +137,10 @@ def score_item(trend: dict, item, supporting: bool) -> tuple[float, bool]:
     elif cat in ("product_form", "form", "shape", "product"):
         qualifies = bool(name_hits) or tax_hit >= 1
     else:
-        qualifies = bool(name_hits) or tax_hit >= 1 or non_colour >= 2
+        # Season / theme trends ("New Year's Eve", "Autumn harvest") need the
+        # occasion itself in the product's name, segment or style tags:
+        # shared materials or colours (metal ~ metallic) are not enough.
+        qualifies = bool(name_hits)
     if _crop_area(item) > MAX_CROP_AREA:
         qualifies, score = False, score - 5.0
     return score, qualifies
