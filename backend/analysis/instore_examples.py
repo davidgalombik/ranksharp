@@ -27,7 +27,6 @@ log = structlog.get_logger()
 MAX_EXAMPLES = 12
 PER_PHOTO = 1          # one crop per shelf photo (2026-12-29): two crops of one photo, or a
                        # missing crop falling back to the whole photo, looked like duplicates
-MIN_QUALIFIED = 4      # below this, top up with the best supporting-cluster items
 
 # Words too vague to count as a match on their own ("light blue" vs "light pink").
 GENERIC = {
@@ -190,18 +189,12 @@ def select_examples(trend: dict, candidates: list[dict], supporting_ids: set[int
     chosen: list[int] = []
     per_photo: dict = {}
     take([r for r in scored if r[1]], chosen, per_photo, allow_used=False)
-    key = KEY_GROUP.get(str(trend.get("category") or "").lower())
-    keyed = bool(key and trend.get(f"dominant_{key}" if key != "styles" else "dominant_styles"))
-    product_form = str(trend.get("category") or "").lower() in ("product_form", "form", "shape", "product")
-    if len(chosen) < MIN_QUALIFIED and not keyed and not product_form:
-        # Season / theme / form trends have no single defining attribute:
-        # top up with the best-matching items of the cited clusters. A colour,
-        # material, pattern or style trend shows only items that carry it -
-        # fewer right photos beat a full row with wrong ones.
-        take([r for r in scored if r[2] in supporting_ids and r[0] > 1.0], chosen, per_photo, allow_used=False)
-    if not chosen:
-        # Nothing qualified: the best cited items, never a whole-shelf crop.
-        take([r for r in scored if (r[1] or r[2] in supporting_ids) and r[0] > -1], chosen, per_photo, allow_used=True)
+    # No top-up with non-qualifying items (2026-12-29): every trend type now
+    # has a real test, and topping up from the cited items brought back
+    # unrelated photos (on a re-pick, the trend's old random ones).
+    # Nothing qualified: show no photos rather than unrelated ones. (A
+    # fallback to the cited items used to bring back the old random picks -
+    # on a re-pick those are the trend's current photos.)
     return chosen
 
 
@@ -263,8 +256,8 @@ async def reselect_examples(db: AsyncSession, trends: list) -> dict:
             old = set((await db.execute(select(InStoreTrendExample.item_id)
                                         .where(InStoreTrendExample.trend_id == t.id))).scalars().all())
             chosen = select_examples(_trend_dict(t), items, supporting_ids=old, used_ids=used)
-            if not chosen:
-                continue
+            # Always replace: a trend with no matching photo loses its old
+            # (unrelated) ones instead of keeping them.
             used.update(chosen)
             await db.execute(delete(InStoreTrendExample).where(InStoreTrendExample.trend_id == t.id))
             for i, iid in enumerate(chosen):
