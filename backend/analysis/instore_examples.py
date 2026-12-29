@@ -7,7 +7,8 @@ all. Now every candidate item is scored against the trend's own attributes
 (the colours, materials, patterns and styles Claude gave it, and the
 attributes the photo reading gave each item), and only items that carry the
 trend's defining attribute are shown, best first, at most two per shelf
-photo. No AI call: it reuses what is already stored.
+photo, and one photo per product per retailer (the same product shot on
+two visits is a duplicate). No AI call: it reuses what is already stored.
 """
 from __future__ import annotations
 
@@ -23,7 +24,8 @@ from sqlalchemy.orm import load_only
 log = structlog.get_logger()
 
 MAX_EXAMPLES = 12
-PER_PHOTO = 2          # crops from one shelf photo, so the examples span shelves
+PER_PHOTO = 1          # one crop per shelf photo (2026-12-29): two crops of one photo, or a
+                       # missing crop falling back to the whole photo, looked like duplicates
 MIN_QUALIFIED = 4      # below this, top up with the best supporting-cluster items
 
 # Words too vague to count as a match on their own ("light blue" vs "light pink").
@@ -98,6 +100,13 @@ def score_item(trend: dict, item, supporting: bool) -> tuple[float, bool]:
     return score, qualifies
 
 
+def _product_key(item, image) -> str:
+    """Same product at the same retailer, whatever the photo: lower-cased
+    product name, letters and digits only."""
+    name = re.sub(r"[^a-z0-9]+", " ", (getattr(item, "product_name", "") or "").lower()).strip()
+    return f"{(getattr(image, 'retailer', None) or '').lower()}|{name}" if name else ""
+
+
 def select_examples(trend: dict, candidates: list[dict], supporting_ids: set[int], used_ids: set[int],
                     max_n: int = MAX_EXAMPLES) -> list[int]:
     """Item ids to show for a trend, best first. `candidates` are
@@ -107,26 +116,38 @@ def select_examples(trend: dict, candidates: list[dict], supporting_ids: set[int
     for c in candidates:
         it = c["item"]
         s, ok = score_item(trend, it, it.id in supporting_ids)
-        scored.append((s, ok, it.id, getattr(c.get("image"), "id", None) or getattr(it, "image_id", None)))
+        scored.append((s, ok, it.id, getattr(c.get("image"), "id", None) or getattr(it, "image_id", None),
+                       _product_key(it, c.get("image"))))
     scored.sort(key=lambda x: (-x[0], x[2]))
 
+    seen_products: set[str] = set()
+
     def take(rows, chosen, per_photo, allow_used):
-        for s, ok, iid, img in rows:
+        for s, ok, iid, img, pkey in rows:
             if len(chosen) >= max_n:
                 break
             if iid in chosen or (not allow_used and iid in used_ids):
                 continue
             if img is not None and per_photo.get(img, 0) >= PER_PHOTO:
                 continue
+            if pkey and pkey in seen_products:
+                continue
             chosen.append(iid)
+            if pkey:
+                seen_products.add(pkey)
             if img is not None:
                 per_photo[img] = per_photo.get(img, 0) + 1
 
     chosen: list[int] = []
     per_photo: dict = {}
     take([r for r in scored if r[1]], chosen, per_photo, allow_used=False)
-    if len(chosen) < MIN_QUALIFIED:
-        # Thin evidence: top up with the best-matching items of the cited clusters.
+    key = KEY_GROUP.get(str(trend.get("category") or "").lower())
+    keyed = bool(key and trend.get(f"dominant_{key}" if key != "styles" else "dominant_styles"))
+    if len(chosen) < MIN_QUALIFIED and not keyed:
+        # Season / theme / form trends have no single defining attribute:
+        # top up with the best-matching items of the cited clusters. A colour,
+        # material, pattern or style trend shows only items that carry it -
+        # fewer right photos beat a full row with wrong ones.
         take([r for r in scored if r[2] in supporting_ids and r[0] > 1.0], chosen, per_photo, allow_used=False)
     if not chosen:
         take([r for r in scored if r[1] or r[2] in supporting_ids], chosen, per_photo, allow_used=True)
