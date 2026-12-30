@@ -676,10 +676,30 @@ async def get_item_image(item_id: int, db: AsyncSession = Depends(get_db)):
                 headers={"Content-Disposition": "inline", "Cache-Control": "public, max-age=86400"},
             )
 
-    # Fallback: serve the parent image (reuses the same conversion logic)
     image = await db.get(InStoreCatalogueImage, item.image_id)
     if not image:
         raise HTTPException(status_code=404, detail="Parent image missing")
+
+    # The crop lives on the worker's disk, not this one (2026-12-30): cut the
+    # product out of the shelf photo with its bbox, once, and cache it here.
+    # Serving the whole shelf photo made every trend tile a wide shelf shot.
+    if item.bbox and image.file_path and Path(image.file_path).exists():
+        cache = Path(settings.instore_catalogue_dir) / "api_crops" / f"{item.id}.jpg"
+        if not cache.exists():
+            from analysis.instore_crops import product_jpeg
+            data = await run_in_threadpool(product_jpeg, None, image.file_path, image.file_type, item.bbox)
+            if data:
+                try:
+                    cache.parent.mkdir(parents=True, exist_ok=True)
+                    cache.write_bytes(data)
+                except OSError:
+                    return Response(content=data, media_type="image/jpeg",
+                                    headers={"Content-Disposition": "inline", "Cache-Control": "public, max-age=86400"})
+        if cache.exists():
+            return FileResponse(str(cache), media_type="image/jpeg",
+                                headers={"Content-Disposition": "inline", "Cache-Control": "public, max-age=86400"})
+
+    # Fallback: serve the parent image (reuses the same conversion logic)
     path = Path(image.file_path)
     if not path.exists():
         raise HTTPException(status_code=404, detail="File missing on disk")

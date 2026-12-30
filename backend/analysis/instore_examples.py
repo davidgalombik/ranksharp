@@ -237,19 +237,15 @@ Below are {n} numbered photos of single products cropped from shelf photos. A ph
 Return ONLY JSON: {{"show": [the numbers of the photos that clearly show the trend]}}"""
 
 
-def _crop_b64(path: str) -> Optional[str]:
-    """A crop as a small JPEG, base64, or None when it cannot be read."""
+def _crop_b64(c: dict) -> Optional[str]:
+    """A candidate's product picture as a small JPEG, base64: the saved crop,
+    or cut from the shelf photo (see instore_crops). None if neither is here."""
     import base64
-    import io
-    try:
-        from PIL import Image
-        img = Image.open(path)
-        img.thumbnail((448, 448))
-        buf = io.BytesIO()
-        img.convert("RGB").save(buf, "JPEG", quality=80)
-        return base64.b64encode(buf.getvalue()).decode()
-    except Exception:  # noqa: BLE001 - missing or unreadable file
-        return None
+    from analysis.instore_crops import product_jpeg
+    it, img = c["item"], c.get("image")
+    data = product_jpeg(getattr(it, "cropped_file_path", None), getattr(img, "file_path", None),
+                        getattr(img, "file_type", None), getattr(it, "bbox", None), max_side=448, quality=80)
+    return base64.b64encode(data).decode() if data else None
 
 
 async def verify_examples(trend: dict, shortlist: list[int], items_by_id: dict, *,
@@ -263,11 +259,16 @@ async def verify_examples(trend: dict, shortlist: list[int], items_by_id: dict, 
     from config import settings
     if not shortlist:
         return []
-    paths = [(iid, getattr(items_by_id[iid]["item"], "cropped_file_path", None)) for iid in shortlist if iid in items_by_id]
-    imgs = await asyncio.gather(*[asyncio.to_thread(_crop_b64, p) if p else asyncio.sleep(0, None) for _, p in paths])
-    numbered = [(iid, b) for (iid, _), b in zip(paths, imgs) if b]
+    ids = [iid for iid in shortlist if iid in items_by_id]
+    imgs = await asyncio.gather(*[asyncio.to_thread(_crop_b64, items_by_id[iid]) for iid in ids])
+    numbered = [(iid, b) for iid, b in zip(ids, imgs) if b]
     if not numbered:
-        return []
+        # No picture readable on this machine: keep the word-matched
+        # shortlist rather than wipe the trend's photos. (2026-12-30: the API
+        # can't see the worker's crop files, and the first version of this
+        # check emptied every trend on a re-pick.)
+        log.warning("instore_example_check_no_images", trend=trend.get("name"), shortlist=len(ids))
+        return ids[:MAX_EXAMPLES]
     content: list[dict] = [{"type": "text", "text": CHECK_PROMPT.format(
         name=trend.get("name", ""), category=trend.get("category", ""),
         description=(trend.get("description") or "")[:800], n=len(numbered))}]
@@ -339,7 +340,8 @@ async def _scope_items(db: AsyncSession, t) -> list[dict]:
                                InStoreCatalogueItem.colours, InStoreCatalogueItem.materials,
                                InStoreCatalogueItem.patterns, InStoreCatalogueItem.style_tags,
                                InStoreCatalogueItem.bbox, InStoreCatalogueItem.cropped_file_path),
-                     load_only(InStoreCatalogueImage.id, InStoreCatalogueImage.retailer))
+                     load_only(InStoreCatalogueImage.id, InStoreCatalogueImage.retailer,
+                               InStoreCatalogueImage.file_path, InStoreCatalogueImage.file_type))
             .where(and_(InStoreCatalogueItem.embedding.isnot(None),
                         InStoreCatalogueItem.prominence.in_(["hero", "main"]))))
     if lo is not None:
