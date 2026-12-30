@@ -81,6 +81,9 @@ interface InStoreTrend {
   // Total stored recommendation count (post image gate). Powers the
   // "View all N recommended products" button label. 0 hides the button.
   total_recommendation_count?: number;
+  // Products Claude named as proof (2026-12-29). null/undefined = not asked
+  // (older analysis); 0 = no product backs it.
+  evidence_count?: number | null;
 }
 
 const CURRENCIES: Record<string, string> = { USD: "$", AUD: "A$", GBP: "£", EUR: "€" };
@@ -239,7 +242,12 @@ function TrendCard({ trend }: { trend: InStoreTrend }) {
             </div>
           ))
         ) : (
-          <div className="col-span-2 row-span-2 flex items-center justify-center text-stone-300 text-2xl">⌂</div>
+          // No photo clearly shows the trend (2026-12-29): say so rather
+          // than show unrelated shelf photos.
+          <div className="col-span-2 row-span-2 flex flex-col items-center justify-center gap-1 px-6 text-center">
+            <span className="text-stone-300 text-2xl" aria-hidden="true">⌂</span>
+            <span className="text-xs text-stone-500">No photo clearly shows this trend</span>
+          </div>
         )}
         {examples.length > 0 && examples.length < 4 &&
           Array.from({ length: 4 - examples.length }).map((_, i) => (
@@ -271,6 +279,17 @@ function TrendCard({ trend }: { trend: InStoreTrend }) {
             {trend.category}
           </span>
           <span className="text-xs text-stone-400">· {trend.item_count} items</span>
+          {trend.evidence_count != null && (trend.evidence_count === 0 ? (
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-900"
+                  title="Claude could not name a product it saw that clearly shows this trend. Treat it as a weak signal.">
+              Weak evidence
+            </span>
+          ) : (
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-800"
+                  title="Products Claude named as proof of this trend; they are shown first in the photos.">
+              Backed by {trend.evidence_count} product{trend.evidence_count === 1 ? "" : "s"}
+            </span>
+          ))}
         </div>
 
         <div>

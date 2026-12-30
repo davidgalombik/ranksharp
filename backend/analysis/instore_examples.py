@@ -27,7 +27,6 @@ log = structlog.get_logger()
 MAX_EXAMPLES = 12
 PER_PHOTO = 1          # one crop per shelf photo (2026-12-29): two crops of one photo, or a
                        # missing crop falling back to the whole photo, looked like duplicates
-MIN_QUALIFIED = 4      # below this, top up with the best supporting-cluster items
 
 # Words too vague to count as a match on their own ("light blue" vs "light pink").
 GENERIC = {
@@ -127,6 +126,14 @@ def score_item(trend: dict, item, supporting: bool) -> tuple[float, bool]:
         | set().union(set(), *(_tokens(str(v)) for v in (item.style_tags or []) + (item.patterns or [])))
     name_hits = _tokens(trend.get("name", "")) & item_words
     score += 2.0 * len(name_hits)
+    # Product words from the trend's description ("led by black-and-gold party
+    # kits, champagne flutes, foil balloons"), minus its colours (a gold
+    # anything would otherwise count). Two are needed,
+    # so one stray word ("Christmas" in "alongside the Christmas story")
+    # is not enough. (2026-12-29)
+    attr_words = set().union(set(), *(_tokens(str(v)) for v in (trend.get("dominant_colours") or [])))
+    desc_hits = (_tokens(trend.get("description", "")) - attr_words) & item_words
+    score += 1.0 * len(desc_hits)
     if supporting:
         score += 1.0
     if getattr(item, "prominence", None) == "hero":
@@ -135,12 +142,12 @@ def score_item(trend: dict, item, supporting: bool) -> tuple[float, bool]:
     if key and groups[key][0]:
         qualifies = key_hit >= 1
     elif cat in ("product_form", "form", "shape", "product"):
-        qualifies = bool(name_hits) or tax_hit >= 1
+        qualifies = bool(name_hits) or tax_hit >= 1 or len(desc_hits) >= 2
     else:
         # Season / theme trends ("New Year's Eve", "Autumn harvest") need the
         # occasion itself in the product's name, segment or style tags:
         # shared materials or colours (metal ~ metallic) are not enough.
-        qualifies = bool(name_hits)
+        qualifies = bool(name_hits) or len(desc_hits) >= 2
     if _crop_area(item) > MAX_CROP_AREA:
         qualifies, score = False, score - 5.0
     return score, qualifies
@@ -154,10 +161,14 @@ def _product_key(item, image) -> str:
 
 
 def select_examples(trend: dict, candidates: list[dict], supporting_ids: set[int], used_ids: set[int],
-                    max_n: int = MAX_EXAMPLES) -> list[int]:
+                    max_n: int = MAX_EXAMPLES, evidence_ids: Optional[list[int]] = None) -> list[int]:
     """Item ids to show for a trend, best first. `candidates` are
     {"item", "image"} dicts (every analysed item in the run's scope);
-    `supporting_ids` the items of the clusters Claude cited."""
+    `supporting_ids` the items of the clusters Claude cited; `evidence_ids`
+    the products Claude named as proof of the trend, shown first (no
+    attribute test: Claude saw them), still one per photo and product."""
+    evidence = [i for i in (evidence_ids or [])]
+    by_id = {c["item"].id: c for c in candidates}
     # Only hero items (2026-12-29): the product the photo is about, not one
     # in the background. A trend with no hero match shows fewer photos.
     candidates = [c for c in candidates if getattr(c["item"], "prominence", None) == "hero"]
@@ -189,26 +200,27 @@ def select_examples(trend: dict, candidates: list[dict], supporting_ids: set[int
 
     chosen: list[int] = []
     per_photo: dict = {}
+    ev_rows = []
+    for iid in evidence:
+        c = by_id.get(iid)
+        if c and _crop_area(c["item"]) <= MAX_CROP_AREA:
+            ev_rows.append((99.0, True, iid, getattr(c.get("image"), "id", None) or getattr(c["item"], "image_id", None),
+                            _product_key(c["item"], c.get("image"))))
+    take(ev_rows, chosen, per_photo, allow_used=True)
     take([r for r in scored if r[1]], chosen, per_photo, allow_used=False)
-    key = KEY_GROUP.get(str(trend.get("category") or "").lower())
-    keyed = bool(key and trend.get(f"dominant_{key}" if key != "styles" else "dominant_styles"))
-    product_form = str(trend.get("category") or "").lower() in ("product_form", "form", "shape", "product")
-    if len(chosen) < MIN_QUALIFIED and not keyed and not product_form:
-        # Season / theme / form trends have no single defining attribute:
-        # top up with the best-matching items of the cited clusters. A colour,
-        # material, pattern or style trend shows only items that carry it -
-        # fewer right photos beat a full row with wrong ones.
-        take([r for r in scored if r[2] in supporting_ids and r[0] > 1.0], chosen, per_photo, allow_used=False)
-    if not chosen:
-        # Nothing qualified: the best cited items, never a whole-shelf crop.
-        take([r for r in scored if (r[1] or r[2] in supporting_ids) and r[0] > -1], chosen, per_photo, allow_used=True)
+    # No top-up with non-qualifying items (2026-12-29): every trend type now
+    # has a real test, and topping up from the cited items brought back
+    # unrelated photos (on a re-pick, the trend's old random ones).
+    # Nothing qualified: show no photos rather than unrelated ones. (A
+    # fallback to the cited items used to bring back the old random picks -
+    # on a re-pick those are the trend's current photos.)
     return chosen
 
 
 # ── Re-pick for analyses that already ran ────────────────────────────────────
 
 def _trend_dict(t) -> dict:
-    return {"name": t.name, "category": t.category, "dominant_colours": t.dominant_colours or [],
+    return {"name": t.name, "category": t.category, "description": t.description or "", "dominant_colours": t.dominant_colours or [],
             "dominant_materials": t.dominant_materials or [], "dominant_patterns": t.dominant_patterns or [],
             "dominant_styles": t.dominant_styles or [], "dominant_taxonomy": t.dominant_taxonomy or []}
 
@@ -262,9 +274,10 @@ async def reselect_examples(db: AsyncSession, trends: list) -> dict:
         for t in sorted(set_trends, key=lambda x: -(x.item_count or 0)):
             old = set((await db.execute(select(InStoreTrendExample.item_id)
                                         .where(InStoreTrendExample.trend_id == t.id))).scalars().all())
-            chosen = select_examples(_trend_dict(t), items, supporting_ids=old, used_ids=used)
-            if not chosen:
-                continue
+            chosen = select_examples(_trend_dict(t), items, supporting_ids=old, used_ids=used,
+                                     evidence_ids=list(getattr(t, "evidence_item_ids", None) or []))
+            # Always replace: a trend with no matching photo loses its old
+            # (unrelated) ones instead of keeping them.
             used.update(chosen)
             await db.execute(delete(InStoreTrendExample).where(InStoreTrendExample.trend_id == t.id))
             for i, iid in enumerate(chosen):
