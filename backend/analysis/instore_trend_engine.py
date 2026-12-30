@@ -107,6 +107,17 @@ def _month_range(
     return (lo, first_of_next_month)
 
 
+def _evidence_ids(td: dict, items_by_id: dict) -> list[int]:
+    """The [P<id>] products Claude cited for a trend, kept only when they are
+    items of this run."""
+    out: list[int] = []
+    for v in td.get("evidence_products") or []:
+        m = re.search(r"\d+", str(v))
+        if m and int(m.group()) in items_by_id and int(m.group()) not in out:
+            out.append(int(m.group()))
+    return out[:12]
+
+
 def _legacy_period(months_window: Optional[int], run_at: datetime) -> Optional[str]:
     """The month a single-month horizon covers when run at `run_at`
     ("This month" = that month, "Last month" = the month before); None for
@@ -211,10 +222,13 @@ Return ONLY JSON in this shape, no prose, no markdown fences:
       "dominant_patterns": ["plaid"],
       "dominant_styles": ["elevated", "handcrafted"],
       "dominant_taxonomy": ["Storage & Organization > Baskets", "Tabletop > Serveware"],
-      "supporting_cluster_indices": [0, 2]
+      "supporting_cluster_indices": [0, 2],
+      "evidence_products": ["P1042", "P877", "P2310"]
     }
   ]
 }
+
+EVIDENCE: for every trend, list in "evidence_products" 3–8 of the sample products (by their [P…] id) that most clearly show it — products that genuinely carry this signal, not ones that merely sit in a supporting cluster. These become the trend's example photos. If no sample product clearly shows a trend, it is not backed by what you saw: drop it rather than return it with an empty list.
 
 Aim for 8–14 distinct trends. Materials and patterns usually account for the most; colour palettes and the seasonal focus next; product forms, motifs and styles where the evidence supports them. Skip thin or speculative ones — quality over count."""
 
@@ -375,6 +389,7 @@ class InStoreTrendEngine:
             # /sets can label each tab and buyers can tell them apart.
             trend.months_window = months_window
             trend.period_month = period_month
+            trend.evidence_item_ids = _evidence_ids(td, items_by_id)
             trend.country = country
             trend.retailer = retailer
             self.db.add(trend)
@@ -569,7 +584,28 @@ class InStoreTrendEngine:
             "top_product_segments": [s for s, _ in segments.most_common(6)],
             "top_retailers": [r for r, _ in retailers.most_common(5)],
             "sample_product_names": random.sample(product_names, min(12, len(product_names))),
+            # With ids, so Claude can name the products that prove a trend
+            # (2026-12-29). Hero items first (the product a photo is about),
+            # one per product name.
+            "sample_products": self._sample_products(items),
         }
+
+    @staticmethod
+    def _sample_products(items: list[dict], n: int = 14) -> list[tuple[int, str]]:
+        pool = list(items)
+        random.shuffle(pool)
+        pool.sort(key=lambda it: 0 if it["item"].prominence == "hero" else 1)
+        out, seen = [], set()
+        for it in pool:
+            name = (it["item"].product_name or "").strip()
+            key = name.lower()
+            if not name or key in seen:
+                continue
+            seen.add(key)
+            out.append((it["item"].id, name))
+            if len(out) >= n:
+                break
+        return out
 
     # ── Claude synthesis ──────────────────────────────────────────────────
 
@@ -665,9 +701,9 @@ class InStoreTrendEngine:
             lines.append(f"  Taxonomy buckets: {', '.join(c['top_taxonomies']) or '(none)'}")
             lines.append(f"  Product formats: {', '.join(c.get('top_product_segments', [])) or '(none)'}")
             lines.append(f"  Retailers: {', '.join(c.get('top_retailers', [])) or '(unknown)'}")
-            lines.append(f"  Sample product names:")
-            for name in c["sample_product_names"]:
-                lines.append(f"    • {name}")
+            lines.append(f"  Sample products ([P<id>] name):")
+            for pid, name in c.get("sample_products") or [(None, n) for n in c["sample_product_names"]]:
+                lines.append(f"    • [P{pid}] {name}" if pid is not None else f"    • {name}")
         return "\n".join(lines)
 
     # ── Record building ───────────────────────────────────────────────────
@@ -719,10 +755,12 @@ class InStoreTrendEngine:
             if 0 <= idx < len(clusters):
                 supporting_ids.update(clusters[idx]["item_ids"])
         chosen = select_examples(
-            {"name": trend.name, "category": trend.category, "dominant_colours": trend.dominant_colours or [],
+            {"name": trend.name, "category": trend.category, "description": trend.description or "",
+             "dominant_colours": trend.dominant_colours or [],
              "dominant_materials": trend.dominant_materials or [], "dominant_patterns": trend.dominant_patterns or [],
              "dominant_styles": trend.dominant_styles or [], "dominant_taxonomy": trend.dominant_taxonomy or []},
             list(items_by_id.values()), supporting_ids, used_ids, max_n=max_examples,
+            evidence_ids=list(trend.evidence_item_ids or []),
         )
         if not chosen:
             return

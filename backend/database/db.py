@@ -347,6 +347,9 @@ async def init_db():
              "WHERE period_month IS NULL AND months_window IN (0, 1) AND created_at IS NOT NULL",
              "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM instore_trends WHERE period_month IS NULL "
              "AND months_window IN (0, 1) AND created_at IS NOT NULL)"),
+            # Products Claude named as proof of each in-store trend (2026-12-29).
+            ("ALTER TABLE instore_trends ADD COLUMN IF NOT EXISTS evidence_item_ids JSON",
+             _col("instore_trends", "evidence_item_ids")),
             ("CREATE INDEX IF NOT EXISTS ix_instore_trends_period_month "
              "ON instore_trends (period_month)",
              _idx("ix_instore_trends_period_month")),

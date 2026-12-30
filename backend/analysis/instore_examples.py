@@ -126,6 +126,14 @@ def score_item(trend: dict, item, supporting: bool) -> tuple[float, bool]:
         | set().union(set(), *(_tokens(str(v)) for v in (item.style_tags or []) + (item.patterns or [])))
     name_hits = _tokens(trend.get("name", "")) & item_words
     score += 2.0 * len(name_hits)
+    # Product words from the trend's description ("led by black-and-gold party
+    # kits, champagne flutes, foil balloons"), minus its colours (a gold
+    # anything would otherwise count). Two are needed,
+    # so one stray word ("Christmas" in "alongside the Christmas story")
+    # is not enough. (2026-12-29)
+    attr_words = set().union(set(), *(_tokens(str(v)) for v in (trend.get("dominant_colours") or [])))
+    desc_hits = (_tokens(trend.get("description", "")) - attr_words) & item_words
+    score += 1.0 * len(desc_hits)
     if supporting:
         score += 1.0
     if getattr(item, "prominence", None) == "hero":
@@ -134,12 +142,12 @@ def score_item(trend: dict, item, supporting: bool) -> tuple[float, bool]:
     if key and groups[key][0]:
         qualifies = key_hit >= 1
     elif cat in ("product_form", "form", "shape", "product"):
-        qualifies = bool(name_hits) or tax_hit >= 1
+        qualifies = bool(name_hits) or tax_hit >= 1 or len(desc_hits) >= 2
     else:
         # Season / theme trends ("New Year's Eve", "Autumn harvest") need the
         # occasion itself in the product's name, segment or style tags:
         # shared materials or colours (metal ~ metallic) are not enough.
-        qualifies = bool(name_hits)
+        qualifies = bool(name_hits) or len(desc_hits) >= 2
     if _crop_area(item) > MAX_CROP_AREA:
         qualifies, score = False, score - 5.0
     return score, qualifies
@@ -153,10 +161,14 @@ def _product_key(item, image) -> str:
 
 
 def select_examples(trend: dict, candidates: list[dict], supporting_ids: set[int], used_ids: set[int],
-                    max_n: int = MAX_EXAMPLES) -> list[int]:
+                    max_n: int = MAX_EXAMPLES, evidence_ids: Optional[list[int]] = None) -> list[int]:
     """Item ids to show for a trend, best first. `candidates` are
     {"item", "image"} dicts (every analysed item in the run's scope);
-    `supporting_ids` the items of the clusters Claude cited."""
+    `supporting_ids` the items of the clusters Claude cited; `evidence_ids`
+    the products Claude named as proof of the trend, shown first (no
+    attribute test: Claude saw them), still one per photo and product."""
+    evidence = [i for i in (evidence_ids or [])]
+    by_id = {c["item"].id: c for c in candidates}
     # Only hero items (2026-12-29): the product the photo is about, not one
     # in the background. A trend with no hero match shows fewer photos.
     candidates = [c for c in candidates if getattr(c["item"], "prominence", None) == "hero"]
@@ -188,6 +200,13 @@ def select_examples(trend: dict, candidates: list[dict], supporting_ids: set[int
 
     chosen: list[int] = []
     per_photo: dict = {}
+    ev_rows = []
+    for iid in evidence:
+        c = by_id.get(iid)
+        if c and _crop_area(c["item"]) <= MAX_CROP_AREA:
+            ev_rows.append((99.0, True, iid, getattr(c.get("image"), "id", None) or getattr(c["item"], "image_id", None),
+                            _product_key(c["item"], c.get("image"))))
+    take(ev_rows, chosen, per_photo, allow_used=True)
     take([r for r in scored if r[1]], chosen, per_photo, allow_used=False)
     # No top-up with non-qualifying items (2026-12-29): every trend type now
     # has a real test, and topping up from the cited items brought back
@@ -201,7 +220,7 @@ def select_examples(trend: dict, candidates: list[dict], supporting_ids: set[int
 # ── Re-pick for analyses that already ran ────────────────────────────────────
 
 def _trend_dict(t) -> dict:
-    return {"name": t.name, "category": t.category, "dominant_colours": t.dominant_colours or [],
+    return {"name": t.name, "category": t.category, "description": t.description or "", "dominant_colours": t.dominant_colours or [],
             "dominant_materials": t.dominant_materials or [], "dominant_patterns": t.dominant_patterns or [],
             "dominant_styles": t.dominant_styles or [], "dominant_taxonomy": t.dominant_taxonomy or []}
 
@@ -255,7 +274,8 @@ async def reselect_examples(db: AsyncSession, trends: list) -> dict:
         for t in sorted(set_trends, key=lambda x: -(x.item_count or 0)):
             old = set((await db.execute(select(InStoreTrendExample.item_id)
                                         .where(InStoreTrendExample.trend_id == t.id))).scalars().all())
-            chosen = select_examples(_trend_dict(t), items, supporting_ids=old, used_ids=used)
+            chosen = select_examples(_trend_dict(t), items, supporting_ids=old, used_ids=used,
+                                     evidence_ids=list(getattr(t, "evidence_item_ids", None) or []))
             # Always replace: a trend with no matching photo loses its old
             # (unrelated) ones instead of keeping them.
             used.update(chosen)

@@ -908,6 +908,11 @@ class InStoreTrend(Base):
     # month" Sets are back-filled from their run date, and legacy
     # multi-month / all-time Sets stay NULL (hidden on the page).
     period_month: Mapped[Optional[str]] = mapped_column(String(7), nullable=True, default=None, index=True)
+    # The sample products Claude named as proof of this trend (2026-12-29):
+    # shown first as its example photos. Empty = Claude could not back the
+    # trend with a product it saw ("weak evidence" on the card). NULL on
+    # trends from before this was asked.
+    evidence_item_ids: Mapped[Optional[list]] = mapped_column(JSON, nullable=True, default=None)
     # Buyer-voice momentum for this single store walk. One of:
     # emerging | noted | prominent | strong_focus | shifting. Mirrors the
     # vocabulary on the buying team's trend boards. `status` is derived
