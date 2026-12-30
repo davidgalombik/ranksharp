@@ -7,9 +7,10 @@ all. Now every candidate item is scored against the trend's own attributes
 (the colours, materials, patterns and styles Claude gave it, and the
 attributes the photo reading gave each item), and only items that carry the
 trend's defining attribute, and only hero items (the product the photo is
-about), are shown, best first, at most two per shelf
+about), are shown, best first, one per shelf
 photo, and one photo per product per retailer (the same product shot on
-two visits is a duplicate). No AI call: it reuses what is already stored.
+two visits is a duplicate). Since 2026-12-30 a vision check (one Sonnet call per
+trend) keeps only the shortlisted crops that show the trend; see below.
 """
 from __future__ import annotations
 
@@ -171,7 +172,9 @@ def select_examples(trend: dict, candidates: list[dict], supporting_ids: set[int
     by_id = {c["item"].id: c for c in candidates}
     # Only hero items (2026-12-29): the product the photo is about, not one
     # in the background. A trend with no hero match shows fewer photos.
-    candidates = [c for c in candidates if getattr(c["item"], "prominence", None) == "hero"]
+    # And only items with a crop: the card shows crops, not shelf photos.
+    candidates = [c for c in candidates if getattr(c["item"], "prominence", None) == "hero"
+                  and getattr(c["item"], "cropped_file_path", True)]
     scored = []
     for c in candidates:
         it = c["item"]
@@ -217,6 +220,100 @@ def select_examples(trend: dict, candidates: list[dict], supporting_ids: set[int
     return chosen
 
 
+# ── Vision check (2026-12-30) ────────────────────────────────────────────────
+# Word rules shortlist; Claude looks at the crops and keeps only those that
+# show the trend. Run once when photos are chosen (a run, or a re-pick) and
+# saved: viewing an analysis never calls it.
+
+SHORTLIST = 16          # crops sent to the vision check per trend
+VISION_CONCURRENCY = 6  # trends checked at once
+CHECK_PROMPT = """You are checking the example photos for an in-store retail trend.
+
+TREND: {name} ({category})
+{description}
+
+Below are {n} numbered photos of single products cropped from shelf photos. A photo belongs to this trend only if the product in it clearly shows the trend's defining signal - the specific material, pattern, motif, colour story, occasion or product form the trend is about. A similar colour, the same product category or a generic holiday look is not enough (for "City-illustrated holiday ceramics", a ceramic mug with a city or building illustration qualifies; a plain red-and-white holiday canister does not).
+
+Return ONLY JSON: {{"show": [the numbers of the photos that clearly show the trend]}}"""
+
+
+def _crop_b64(path: str) -> Optional[str]:
+    """A crop as a small JPEG, base64, or None when it cannot be read."""
+    import base64
+    import io
+    try:
+        from PIL import Image
+        img = Image.open(path)
+        img.thumbnail((448, 448))
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, "JPEG", quality=80)
+        return base64.b64encode(buf.getvalue()).decode()
+    except Exception:  # noqa: BLE001 - missing or unreadable file
+        return None
+
+
+async def verify_examples(trend: dict, shortlist: list[int], items_by_id: dict, *,
+                          ref_id: Optional[int] = None) -> list[int]:
+    """The shortlisted item ids whose crop Claude confirms shows the trend,
+    in shortlist order. Crops that can't be read are dropped. If the check
+    itself fails, the shortlist is kept (a word-matched photo beats none
+    after a transient API error)."""
+    import asyncio
+    from analysis.claude_raw import messages_create, parse_json, response_text
+    from config import settings
+    if not shortlist:
+        return []
+    paths = [(iid, getattr(items_by_id[iid]["item"], "cropped_file_path", None)) for iid in shortlist if iid in items_by_id]
+    imgs = await asyncio.gather(*[asyncio.to_thread(_crop_b64, p) if p else asyncio.sleep(0, None) for _, p in paths])
+    numbered = [(iid, b) for (iid, _), b in zip(paths, imgs) if b]
+    if not numbered:
+        return []
+    content: list[dict] = [{"type": "text", "text": CHECK_PROMPT.format(
+        name=trend.get("name", ""), category=trend.get("category", ""),
+        description=(trend.get("description") or "")[:800], n=len(numbered))}]
+    for n, (_, b) in enumerate(numbered, 1):
+        content.append({"type": "text", "text": f"Photo {n}:"})
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b}})
+    body = {"model": settings.aldi_recommend_fast_model, "max_tokens": 16000,
+            "messages": [{"role": "user", "content": content}]}
+    try:
+        data = await messages_create(body, feature="instore_example_check", ref_type="instore_trend", ref_id=ref_id)
+        raw = parse_json(response_text(data))
+        show = raw.get("show") if isinstance(raw, dict) else raw
+        keep = set()
+        for v in show or []:
+            try:
+                keep.add(int(str(v).strip("[] ")))
+            except (TypeError, ValueError):
+                continue
+    except Exception as exc:  # noqa: BLE001
+        log.warning("instore_example_check_failed", trend=trend.get("name"), error=str(exc)[:200])
+        return [iid for iid, _ in numbered][:MAX_EXAMPLES]
+    return [iid for n, (iid, _) in enumerate(numbered, 1) if n in keep][:MAX_EXAMPLES]
+
+
+async def choose_examples_many(jobs: list[dict], items_by_id: dict,
+                               used: Optional[set[int]] = None) -> list[list[int]]:
+    """Examples for several trends of one Set. Shortlists are built in order
+    (so two trends don't share crops), then checked in parallel.
+    Each job: {trend, supporting, evidence, ref_id}."""
+    import asyncio
+    used = set(used or set())
+    candidates = list(items_by_id.values())
+    shortlists = []
+    for j in jobs:
+        sl = select_examples(j["trend"], candidates, j.get("supporting") or set(), used, max_n=SHORTLIST,
+                             evidence_ids=j.get("evidence") or [])
+        used.update(sl)
+        shortlists.append(sl)
+    sem = asyncio.Semaphore(VISION_CONCURRENCY)
+
+    async def one(j, sl):
+        async with sem:
+            return await verify_examples(j["trend"], sl, items_by_id, ref_id=j.get("ref_id"))
+    return await asyncio.gather(*[one(j, sl) for j, sl in zip(jobs, shortlists)])
+
+
 # ── Re-pick for analyses that already ran ────────────────────────────────────
 
 def _trend_dict(t) -> dict:
@@ -241,7 +338,7 @@ async def _scope_items(db: AsyncSession, t) -> list[dict]:
                                InStoreCatalogueItem.product_segment, InStoreCatalogueItem.prominence,
                                InStoreCatalogueItem.colours, InStoreCatalogueItem.materials,
                                InStoreCatalogueItem.patterns, InStoreCatalogueItem.style_tags,
-                               InStoreCatalogueItem.bbox),
+                               InStoreCatalogueItem.bbox, InStoreCatalogueItem.cropped_file_path),
                      load_only(InStoreCatalogueImage.id, InStoreCatalogueImage.retailer))
             .where(and_(InStoreCatalogueItem.embedding.isnot(None),
                         InStoreCatalogueItem.prominence.in_(["hero", "main"]))))
@@ -270,15 +367,17 @@ async def reselect_examples(db: AsyncSession, trends: list) -> dict:
         items = await _scope_items(db, set_trends[0])
         if not items:
             continue
-        used: set[int] = set()
-        for t in sorted(set_trends, key=lambda x: -(x.item_count or 0)):
+        ordered = sorted(set_trends, key=lambda x: -(x.item_count or 0))
+        jobs = []
+        for t in ordered:
             old = set((await db.execute(select(InStoreTrendExample.item_id)
                                         .where(InStoreTrendExample.trend_id == t.id))).scalars().all())
-            chosen = select_examples(_trend_dict(t), items, supporting_ids=old, used_ids=used,
-                                     evidence_ids=list(getattr(t, "evidence_item_ids", None) or []))
+            jobs.append({"trend": _trend_dict(t), "supporting": old, "ref_id": t.id,
+                         "evidence": list(getattr(t, "evidence_item_ids", None) or [])})
+        results = await choose_examples_many(jobs, {c["item"].id: c for c in items})
+        for t, chosen in zip(ordered, results):
             # Always replace: a trend with no matching photo loses its old
             # (unrelated) ones instead of keeping them.
-            used.update(chosen)
             await db.execute(delete(InStoreTrendExample).where(InStoreTrendExample.trend_id == t.id))
             for i, iid in enumerate(chosen):
                 db.add(InStoreTrendExample(trend_id=t.id, item_id=iid, relevance_score=1.0 - i * 0.05,

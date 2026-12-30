@@ -409,8 +409,10 @@ class InStoreTrendEngine:
             ))
             used_ids = set(prior_ex_result.scalars().all())
 
-        for trend, td in new_trends:
-            await self._create_examples(trend, td, clusters, items_by_id, used_ids)
+        # Example photos: word rules shortlist, then one vision check per
+        # trend, in parallel (2026-12-30). Saved, so viewing never re-checks.
+        self._progress(82, "Checking example photos…")
+        await self._create_all_examples(new_trends, clusters, items_by_id, used_ids)
 
         # Commit trends + examples BEFORE the slow recommendations phase.
         # If a pgvector query in _create_recommendations fails and
@@ -732,6 +734,29 @@ class InStoreTrendEngine:
             dominant_styles=td.get("dominant_styles") or [],
             dominant_taxonomy=td.get("dominant_taxonomy") or [],
         )
+
+    async def _create_all_examples(self, new_trends, clusters, items_by_id, used_ids) -> None:
+        from analysis.instore_examples import choose_examples_many
+        jobs = []
+        for trend, td in new_trends:
+            supporting: set[int] = set()
+            for idx in td.get("supporting_cluster_indices") or []:
+                if 0 <= idx < len(clusters):
+                    supporting.update(clusters[idx]["item_ids"])
+            jobs.append({"trend": {"name": trend.name, "category": trend.category, "description": trend.description or "",
+                                   "dominant_colours": trend.dominant_colours or [],
+                                   "dominant_materials": trend.dominant_materials or [],
+                                   "dominant_patterns": trend.dominant_patterns or [],
+                                   "dominant_styles": trend.dominant_styles or [],
+                                   "dominant_taxonomy": trend.dominant_taxonomy or []},
+                         "supporting": supporting, "evidence": list(trend.evidence_item_ids or []), "ref_id": trend.id})
+        results = await choose_examples_many(jobs, items_by_id, used=used_ids)
+        for (trend, td), chosen in zip(new_trends, results):
+            used_ids.update(chosen)
+            for i, iid in enumerate(chosen):
+                self.db.add(InStoreTrendExample(trend_id=trend.id, item_id=iid,
+                                                relevance_score=1.0 - (i * 0.05), is_hero=(i == 0)))
+            trend.item_count = max(len(chosen), td.get("item_count", len(chosen)))
 
     async def _create_examples(
         self,

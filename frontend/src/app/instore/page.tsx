@@ -670,14 +670,14 @@ function InStoreTrendsPageInner() {
   const [repicking, setRepicking] = useState(false);
   const [repickNote, setRepickNote] = useState<string | null>(null);
   const repick = async (s: InStoreSet | null) => {
-    if (!s && !confirm("Re-pick the example photos of every in-store analysis? It runs in the background and takes a few minutes. No AI cost.")) return;
+    if (!s && !confirm("Re-check the example photos of every in-store analysis? AI looks at each candidate photo and keeps only those that show the trend. It runs in the background for several minutes and costs about $2–5 in total.")) return;
     setRepicking(true); setRepickNote(null);
     try {
       const qs = s ? `?report_id=${s.report_id}&generation=${s.generation}` : "";
       const res = await fetch(`${API_BASE}/api/instore-trends/reselect-examples${qs}`, { method: "POST" });
       if (!res.ok) throw new Error(await res.text());
       if (s) { await loadReport(setKey(s)); setRepickNote("Photos re-picked for this analysis."); }
-      else setRepickNote("Re-picking photos for every analysis in the background. Refresh in a few minutes.");
+      else setRepickNote("Checking photos for every analysis in the background. Refresh in about 10 minutes.");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1050,13 +1050,14 @@ function InStoreTrendsPageInner() {
               the meta row above. The summary carries the actual
               value from Claude. */}
           <p className="text-sm text-stone-600">{report.summary}</p>
-          {/* Re-pick example photos with the attribute-matched selection
-              (2026-12-29). Free: no AI calls. */}
+          {/* Re-pick example photos: word rules shortlist, then an AI vision
+              check keeps only photos that show the trend (2026-12-30).
+              About 30 s for one analysis; results are saved. */}
           {effectiveSet && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-xs">
               <button type="button" disabled={repicking} onClick={() => repick(effectiveSet)}
                       className="font-semibold text-blue-700 hover:underline disabled:opacity-50">
-                {repicking ? "Re-picking photos…" : "↻ Re-pick example photos"}
+                {repicking ? "Checking photos… about 30 s" : "↻ Re-pick example photos"}
               </button>
               <button type="button" disabled={repicking} onClick={() => repick(null)}
                       className="text-stone-500 hover:underline disabled:opacity-50">

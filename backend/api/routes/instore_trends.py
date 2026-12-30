@@ -288,7 +288,8 @@ async def reselect_examples_route(
 ):
     """Re-pick example photos with the attribute-matched selection
     (2026-12-29). With report_id + generation: that Set, done now. Without:
-    every Set, in the background (no AI calls, free)."""
+    every Set, in the background. Each trend gets one vision check of its
+    shortlisted crops (Sonnet, about 1–2 cents a trend; 2026-12-30)."""
     if report_id is None:
         from tasks.analysis_tasks import reselect_instore_examples_task
         task = reselect_instore_examples_task.apply_async(queue="reports")
