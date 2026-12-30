@@ -913,6 +913,11 @@ class InStoreTrend(Base):
     # trend with a product it saw ("weak evidence" on the card). NULL on
     # trends from before this was asked.
     evidence_item_ids: Mapped[Optional[list]] = mapped_column(JSON, nullable=True, default=None)
+    # How its example photos were chosen (2026-12-30): {"hero": n, "main": n,
+    # "checked": n, "tier": "hero"|"main"|None, "unchecked": bool} - shortlist
+    # sizes per tier, photos the AI looked at, where the kept ones came from.
+    # Explains an empty card ("no product matched" vs "AI rejected them").
+    example_check: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True, default=None)
     # Buyer-voice momentum for this single store walk. One of:
     # emerging | noted | prominent | strong_focus | shifting. Mirrors the
     # vocabulary on the buying team's trend boards. `status` is derived

@@ -162,7 +162,8 @@ def _product_key(item, image) -> str:
 
 
 def select_examples(trend: dict, candidates: list[dict], supporting_ids: set[int], used_ids: set[int],
-                    max_n: int = MAX_EXAMPLES, evidence_ids: Optional[list[int]] = None) -> list[int]:
+                    max_n: int = MAX_EXAMPLES, evidence_ids: Optional[list[int]] = None,
+                    prominence: str = "hero") -> list[int]:
     """Item ids to show for a trend, best first. `candidates` are
     {"item", "image"} dicts (every analysed item in the run's scope);
     `supporting_ids` the items of the clusters Claude cited; `evidence_ids`
@@ -173,7 +174,10 @@ def select_examples(trend: dict, candidates: list[dict], supporting_ids: set[int
     # Only hero items (2026-12-29): the product the photo is about, not one
     # in the background. A trend with no hero match shows fewer photos.
     # And only items with a crop: the card shows crops, not shelf photos.
-    candidates = [c for c in candidates if getattr(c["item"], "prominence", None) == "hero"
+    # `prominence` "main" is the fallback tier when no hero item qualifies
+    # (2026-12-30): baskets on a lower shelf under a featured display are
+    # labelled main, not hero.
+    candidates = [c for c in candidates if getattr(c["item"], "prominence", None) == prominence
                   and getattr(c["item"], "cropped_file_path", True)]
     scored = []
     for c in candidates:
@@ -249,7 +253,7 @@ def _crop_b64(c: dict) -> Optional[str]:
 
 
 async def verify_examples(trend: dict, shortlist: list[int], items_by_id: dict, *,
-                          ref_id: Optional[int] = None) -> list[int]:
+                          ref_id: Optional[int] = None, info: Optional[dict] = None) -> list[int]:
     """The shortlisted item ids whose crop Claude confirms shows the trend,
     in shortlist order. Crops that can't be read are dropped. If the check
     itself fails, the shortlist is kept (a word-matched photo beats none
@@ -262,12 +266,16 @@ async def verify_examples(trend: dict, shortlist: list[int], items_by_id: dict, 
     ids = [iid for iid in shortlist if iid in items_by_id]
     imgs = await asyncio.gather(*[asyncio.to_thread(_crop_b64, items_by_id[iid]) for iid in ids])
     numbered = [(iid, b) for iid, b in zip(ids, imgs) if b]
+    if info is not None:
+        info["checked"] = info.get("checked", 0) + len(numbered)
     if not numbered:
         # No picture readable on this machine: keep the word-matched
         # shortlist rather than wipe the trend's photos. (2026-12-30: the API
         # can't see the worker's crop files, and the first version of this
         # check emptied every trend on a re-pick.)
         log.warning("instore_example_check_no_images", trend=trend.get("name"), shortlist=len(ids))
+        if info is not None:
+            info["unchecked"] = True
         return ids[:MAX_EXAMPLES]
     content: list[dict] = [{"type": "text", "text": CHECK_PROMPT.format(
         name=trend.get("name", ""), category=trend.get("category", ""),
@@ -289,30 +297,58 @@ async def verify_examples(trend: dict, shortlist: list[int], items_by_id: dict, 
                 continue
     except Exception as exc:  # noqa: BLE001
         log.warning("instore_example_check_failed", trend=trend.get("name"), error=str(exc)[:200])
+        if info is not None:
+            info["unchecked"] = True
         return [iid for iid, _ in numbered][:MAX_EXAMPLES]
     return [iid for n, (iid, _) in enumerate(numbered, 1) if n in keep][:MAX_EXAMPLES]
 
 
 async def choose_examples_many(jobs: list[dict], items_by_id: dict,
-                               used: Optional[set[int]] = None) -> list[list[int]]:
-    """Examples for several trends of one Set. Shortlists are built in order
-    (so two trends don't share crops), then checked in parallel.
+                               used: Optional[set[int]] = None) -> list[tuple[list[int], dict]]:
+    """Examples for several trends of one Set: [(item ids, info)] per job.
+    Hero items are shortlisted in order (so two trends don't share crops)
+    and checked in parallel; a trend left with nothing then tries main
+    items the same way (2026-12-30). `info` records what happened, for the
+    card's "why no photo" line: hero / main shortlist sizes, photos the AI
+    checked, the tier the photos came from.
     Each job: {trend, supporting, evidence, ref_id}."""
     import asyncio
     used = set(used or set())
     candidates = list(items_by_id.values())
-    shortlists = []
-    for j in jobs:
-        sl = select_examples(j["trend"], candidates, j.get("supporting") or set(), used, max_n=SHORTLIST,
-                             evidence_ids=j.get("evidence") or [])
-        used.update(sl)
-        shortlists.append(sl)
     sem = asyncio.Semaphore(VISION_CONCURRENCY)
+    infos = [{"hero": 0, "main": 0, "checked": 0, "tier": None} for _ in jobs]
 
-    async def one(j, sl):
+    def shortlist(tier: str, which: list[int]) -> dict[int, list[int]]:
+        out = {}
+        for k in which:
+            j = jobs[k]
+            sl = select_examples(j["trend"], candidates, j.get("supporting") or set(), used, max_n=SHORTLIST,
+                                 evidence_ids=(j.get("evidence") or []) if tier == "hero" else [], prominence=tier)
+            used.update(sl)
+            infos[k][tier] = len(sl)
+            out[k] = sl
+        return out
+
+    async def check(k: int, sl: list[int]) -> list[int]:
         async with sem:
-            return await verify_examples(j["trend"], sl, items_by_id, ref_id=j.get("ref_id"))
-    return await asyncio.gather(*[one(j, sl) for j, sl in zip(jobs, shortlists)])
+            return await verify_examples(jobs[k]["trend"], sl, items_by_id, ref_id=jobs[k].get("ref_id"), info=infos[k])
+
+    results: dict[int, list[int]] = {}
+    hero = shortlist("hero", list(range(len(jobs))))
+    for k, kept in zip(hero, await asyncio.gather(*[check(k, sl) for k, sl in hero.items()])):
+        results[k] = kept
+        if kept:
+            infos[k]["tier"] = "hero"
+    # Hero photos rejected or none matched: try main items, still AI-checked.
+    empty = [k for k in range(len(jobs)) if not results.get(k)]
+    if empty:
+        used.difference_update(i for k in empty for i in hero.get(k, []))
+        main = shortlist("main", empty)
+        for k, kept in zip(main, await asyncio.gather(*[check(k, sl) for k, sl in main.items()])):
+            results[k] = kept
+            if kept:
+                infos[k]["tier"] = "main"
+    return [(results.get(k, []), infos[k]) for k in range(len(jobs))]
 
 
 # ── Re-pick for analyses that already ran ────────────────────────────────────
@@ -377,7 +413,8 @@ async def reselect_examples(db: AsyncSession, trends: list) -> dict:
             jobs.append({"trend": _trend_dict(t), "supporting": old, "ref_id": t.id,
                          "evidence": list(getattr(t, "evidence_item_ids", None) or [])})
         results = await choose_examples_many(jobs, {c["item"].id: c for c in items})
-        for t, chosen in zip(ordered, results):
+        for t, (chosen, info) in zip(ordered, results):
+            t.example_check = info
             # Always replace: a trend with no matching photo loses its old
             # (unrelated) ones instead of keeping them.
             await db.execute(delete(InStoreTrendExample).where(InStoreTrendExample.trend_id == t.id))

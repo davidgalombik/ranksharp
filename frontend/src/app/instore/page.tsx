@@ -84,6 +84,8 @@ interface InStoreTrend {
   // Products Claude named as proof (2026-12-29). null/undefined = not asked
   // (older analysis); 0 = no product backs it.
   evidence_count?: number | null;
+  // How the example photos were chosen (2026-12-30); explains an empty card.
+  example_check?: { hero?: number; main?: number; checked?: number; tier?: "hero" | "main" | null; unchecked?: boolean } | null;
 }
 
 const CURRENCIES: Record<string, string> = { USD: "$", AUD: "A$", GBP: "£", EUR: "€" };
@@ -247,6 +249,14 @@ function TrendCard({ trend }: { trend: InStoreTrend }) {
           <div className="col-span-2 row-span-2 flex flex-col items-center justify-center gap-1 px-6 text-center">
             <span className="text-stone-300 text-2xl" aria-hidden="true">⌂</span>
             <span className="text-xs text-stone-500">No photo clearly shows this trend</span>
+            {(() => {
+              const c = trend.example_check;
+              if (!c) return null;
+              const why = (c.hero ?? 0) + (c.main ?? 0) === 0
+                ? "No product in the photos is labelled with this trend's features."
+                : `AI checked ${c.checked ?? 0} product photo${c.checked === 1 ? "" : "s"}; none clearly showed it.`;
+              return <span className="text-[11px] text-stone-400 leading-snug">{why}</span>;
+            })()}
           </div>
         )}
         {examples.length > 0 && examples.length < 4 &&

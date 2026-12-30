@@ -751,7 +751,8 @@ class InStoreTrendEngine:
                                    "dominant_taxonomy": trend.dominant_taxonomy or []},
                          "supporting": supporting, "evidence": list(trend.evidence_item_ids or []), "ref_id": trend.id})
         results = await choose_examples_many(jobs, items_by_id, used=used_ids)
-        for (trend, td), chosen in zip(new_trends, results):
+        for (trend, td), (chosen, info) in zip(new_trends, results):
+            trend.example_check = info
             used_ids.update(chosen)
             for i, iid in enumerate(chosen):
                 self.db.add(InStoreTrendExample(trend_id=trend.id, item_id=iid,
