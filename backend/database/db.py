@@ -350,6 +350,8 @@ async def init_db():
             # Products Claude named as proof of each in-store trend (2026-12-29).
             ("ALTER TABLE instore_trends ADD COLUMN IF NOT EXISTS evidence_item_ids JSON",
              _col("instore_trends", "evidence_item_ids")),
+            ("ALTER TABLE instore_trends ADD COLUMN IF NOT EXISTS example_check JSON",
+             _col("instore_trends", "example_check")),
             ("CREATE INDEX IF NOT EXISTS ix_instore_trends_period_month "
              "ON instore_trends (period_month)",
              _idx("ix_instore_trends_period_month")),

@@ -71,6 +71,8 @@ class InStoreTrendOut(BaseModel):
     # Products Claude named as proof of the trend (2026-12-29). None = the
     # trend predates this (not asked); 0 = Claude could not back it.
     evidence_count: Optional[int] = None
+    # How the photos were chosen; explains an empty card (2026-12-30).
+    example_check: Optional[dict] = None
 
 
 class InStoreReportOut(BaseModel):
@@ -826,6 +828,7 @@ async def _build_report_out(
             recommendations=recs[:6],
             total_recommendation_count=len(recs),
             evidence_count=(len(t.evidence_item_ids) if t.evidence_item_ids is not None else None),
+            example_check=t.example_check,
         )
 
     rising = [to_out(t) for t in trends if t.status == TrendStatus.RISING]
