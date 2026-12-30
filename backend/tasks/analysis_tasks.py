@@ -324,7 +324,7 @@ async def _run_instore_trend_analysis(task, months_window=None, country=None, re
 @app.task(bind=True, queue="reports")
 def reselect_instore_examples_task(self):
     """Re-pick example photos for every in-store trend Set with the
-    attribute-matched selection (2026-12-29). No AI calls."""
+    attribute-matched shortlist and the vision check (2026-12-29 / 12-30)."""
     async def _run():
         from database.db import AsyncSessionLocal, async_engine
         from analysis.instore_examples import reselect_examples
